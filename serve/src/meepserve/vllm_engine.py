@@ -176,7 +176,9 @@ class VllmBase:
         self.tokenizer = AutoTokenizer.from_pretrained(str(self.path), legacy=False)
         if self.tokenizer.pad_token_id is None:
             raise PartError(f"the tokenizer of {path} has no pad token")
-        self.states_dir = Path(tempfile.mkdtemp(prefix="meepserve-states-", dir="/dev/shm"))
+        # On disk, kept in the page cache: a request of many questions saves one block of states (16 x hidden x 2
+        # bytes) per candidate, together more than a pod's /dev/shm of 64 MiB
+        self.states_dir = Path(tempfile.mkdtemp(prefix="meepserve-states-"))
         self.adapters_dir = Path(tempfile.mkdtemp(prefix="meepserve-adapters-"))
         kwargs = dict(
             model=str(self.path), dtype="bfloat16", enable_lora=True, max_lora_rank=MAX_LORA_RANK,
@@ -345,14 +347,17 @@ class VllmBase:
         paths = [str(self.states_dir / f"{uuid.uuid4().hex}.safetensors") for _ in prompts]
         params = [SamplingParams(temperature=0, max_tokens=1, detokenize=False,
                                  extra_args={"kv_transfer_params": {"hidden_states_path": p}}) for p in paths]
-        out = self._submit([TokensPrompt(prompt_token_ids=p) for p in prompts], params, adapter)
+        saved = paths
+        try:
+            out = self._submit([TokensPrompt(prompt_token_ids=p) for p in prompts], params, adapter)
+            saved = [(o.kv_transfer_params or {}).get("hidden_states_path", path) for o, path in zip(out, paths)]
+            datas = [load_hidden_states(s) for s in saved]
+        finally:
+            # Every request's files go, those after a failed one too
+            for s in saved:
+                _drop(s, cleanup_hidden_states)
         found = []
-        for prompt, o, path in zip(prompts, out, paths):
-            saved = (o.kv_transfer_params or {}).get("hidden_states_path", path)
-            try:
-                data = load_hidden_states(saved)
-            finally:
-                cleanup_hidden_states(saved)
+        for prompt, data in zip(prompts, datas):
             # The rows of the block that holds the last prompt token, up to it (meepserve.vllm_connector)
             states, ids = data["hidden_states"], data["token_ids"]
             if (states.shape[0] != ids.shape[0] or states.shape[-1] != self.hidden or not ids.numel()
