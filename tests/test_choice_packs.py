@@ -10,7 +10,14 @@ import torch
 import meepsquared as m2
 from meepsquared import _choice, _choice_job
 
+from conftest import CHATML
 from test_choice import chooser_of, make_job, make_sliding_model, rows, write
+
+
+@pytest.fixture
+def tokenizer(chat_tokenizer):
+    return chat_tokenizer(CHATML)
+
 
 # Questions of different lengths and candidates; the last one's shared text is longer than the sliding window of 4
 QUESTIONS = rows(4) + [{**rows(1)[0], "prompt": "the sloth sleeps and the hare runs fast and the sloth sleeps "}]
