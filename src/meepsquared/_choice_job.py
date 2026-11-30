@@ -701,7 +701,8 @@ def _priced_text(coefficients: dict, step: float, gpus: int) -> str:
     share = (f"{c['tokens']:.3f} s per 1,000 padded tokens read, {c['passes']:.3f} s per forward pass, "
              f"{c['questions']:.3f} s per question and {c['share']:.3f} s per share, fitted to the timed shares")
     if gpus == 1:
-        return f"each update priced from the tokens and passes its questions read: {share}; and {step:.2f} s for the step"
+        return (f"each update priced from the tokens and passes its questions read: {share}; and {step:.2f} s for the "
+                "step")
     return (f"each update priced at its slowest GPU's share, from the tokens and passes the share's questions read: "
             f"{share}; and {step:.2f} s to sum the gradients among the GPUs and step")
 
