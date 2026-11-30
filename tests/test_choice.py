@@ -717,6 +717,17 @@ def test_each_groups_loss_is_logged_beside_the_loss(tokenizer, tmp_path):
         assert (first[step] + second[step]) / 2 == pytest.approx(losses[step], abs=1e-3)
 
 
+# The plan's timed steps run the questions' losses before the training; the first log counts the training's only
+def test_the_plans_timed_steps_are_not_in_the_first_groups_loss(tokenizer, tmp_path):
+    data = write(tmp_path / "grouped.jsonl", grouped_rows())
+    job = make_job(tokenizer, tmp_path, data=data, timed_steps=1, recipe={"train_group_column": "question"})
+    trainer = job.trainer()
+    job.train()
+    losses = logged(trainer, "loss")
+    first, second = logged(trainer, "loss/in the sentence_"), logged(trainer, "loss/subject_ not here")
+    assert (first[1] + second[1]) / 2 == pytest.approx(losses[1], abs=1e-3)
+
+
 def test_a_group_without_a_question_in_the_window_logs_nothing(tokenizer, tmp_path):
     # The first four questions (steps 1 and 2) are of one group, the last four of the other
     found = [{**row, "question": "early" if i < 4 else "late"} for i, row in enumerate(rows(8))]

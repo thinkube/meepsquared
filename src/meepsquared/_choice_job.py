@@ -288,6 +288,8 @@ class ChoiceTrainer(Trainer):
 
     def train(self, resume_from_checkpoint=None, **kwargs):
         """Trains; a training with a start_from state and no checkpoint to resume starts from that state."""
+        # The plan's timed steps run compute_loss before the training; their losses are not the training's
+        self._group_losses = {}
         if resume_from_checkpoint is not None or self.settings["start"] is None:
             return super().train(resume_from_checkpoint=resume_from_checkpoint, **kwargs)
         from transformers.trainer import TRAINER_STATE_NAME
