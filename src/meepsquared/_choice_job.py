@@ -73,7 +73,7 @@ HEAD_LEARNING_RATE = 1e-3
 EFFECTIVE_BATCH = 4
 WARMUP_STEPS = 400
 HEAD_ONLY = 500
-CANDIDATES_PER_PASS = 4
+CANDIDATES_PER_PASS = None
 HEAD = "set"
 SET_LAYERS = 1
 # The plan times one milestone on this many of its rows, spread over them, and scales the time by the tokens read:
@@ -93,12 +93,15 @@ SEED = 42
 REFERENCE = "the setting of the reference choice training on Gemma 4 E4B"
 # The format of the measurements a choice plan keeps for a later plan to reuse (measured_key): raised when what the
 # time of a step or the memory depends on changes in Meep², so that measurements of other code are not reused
-MEASUREMENTS = 3
+MEASUREMENTS = 4
 # The times the plan sums the gradients among the GPUs to time it, after one to warm up
 TIMED_SUMS = 5
-# The padded tokens one forward pass reads at most (overrides.pass_tokens): several short questions are read
-# together, a longer one alone
-PASS_TOKENS = 2048
+# The tokens a forward pass holds at most (overrides.pass_tokens, see meepsquared._choice) while the plan times
+# updates, and when it times none; the plan then chooses it from the memory it measured (MEMORY_USE)
+PASS_TOKENS = 4096
+# The share of the GPU's memory the passes may fill, by the memory measured as it grows with a pass's tokens; the
+# rest is the allocator's and the other processes' on the GPU
+MEMORY_USE = 0.85
 # The updates the plan times (see time_updates), after one to warm up
 TIMED_UPDATES = 12
 # The lines of the plan that need the model loaded, which a plan reusing measurements takes from the plan that
@@ -680,12 +683,31 @@ def measured_key(job) -> dict:
             "none_output": recipe.none_output if recipe.none_output is not None else NONE_OUTPUT,
             "candidates_per_pass": (recipe.candidates_per_pass if recipe.candidates_per_pass is not None
                                     else CANDIDATES_PER_PASS),
-            "pass_tokens": pass_tokens_of(job),
+            "pass_tokens": job.overrides.pass_tokens,
             "gpus": gpus_of(job)}
 
 
-def pass_tokens_of(job) -> int:
-    return job.overrides.pass_tokens if job.overrides.pass_tokens is not None else PASS_TOKENS
+def fit_memory(points: list) -> dict:
+    """The memory a share takes as it grows with the most tokens one of its passes holds: {"base", "per_token"} by
+    least squares over the timed shares ((largest pass's tokens, peak bytes) each); a slope the fit makes negative is
+    0 and the base the largest peak."""
+    if len({t for t, _ in points}) < 2:
+        return {"base": float(max(b for _, b in points)), "per_token": 0.0}
+    found = torch.linalg.lstsq(torch.tensor([[float(t), 1.0] for t, _ in points], dtype=torch.float64),
+                               torch.tensor([[float(b)] for _, b in points], dtype=torch.float64)).solution
+    per_token, base = float(found[0, 0]), float(found[1, 0])
+    if per_token < 0:
+        return {"base": float(max(b for _, b in points)), "per_token": 0.0}
+    return {"base": base, "per_token": per_token}
+
+
+def chosen_pass_tokens(fit: dict, total_bytes: int) -> int:
+    """The most tokens a pass may hold so that a share's memory, by the fit, stays within MEMORY_USE of the GPU's
+    total_bytes; at least PASS_TOKENS's when the memory does not grow with them."""
+    room = MEMORY_USE * total_bytes - fit["base"]
+    if fit["per_token"] <= 0:
+        return PASS_TOKENS
+    return max(1, int(room / fit["per_token"]))
 
 
 KEY_NAMES = {"format": "Meep²'s measurement format", "model": "the model", "method": "the method",
@@ -693,6 +715,13 @@ KEY_NAMES = {"format": "Meep²'s measurement format", "model": "the model", "met
              "set_layers": "the set layers", "none_output": "the none output",
              "candidates_per_pass": "the candidates per pass", "pass_tokens": "the tokens per forward pass",
              "gpus": "the number of GPUs"}
+
+
+def _passes_text(fit: dict, total_bytes: int) -> str:
+    """How the plan chose the tokens a pass holds, for the plan's line "pass tokens"."""
+    return (f"the memory of a share measured as {fit['base'] / 2**30:.2f} GiB and {fit['per_token'] * 1000 / 2**30:.3f} "
+            f"GiB per 1,000 tokens of its largest pass, filling {MEMORY_USE:.0%} of the GPU's "
+            f"{total_bytes / 2**30:.1f} GiB")
 
 
 def _priced_text(coefficients: dict, step: float, gpus: int) -> str:
@@ -875,17 +904,21 @@ def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
             torch.cuda.synchronize(device)
         return time.perf_counter()
 
-    points, steps = [], []
+    points, steps, memory = [], [], []
     chooser.train()
     try:
         if cuda:
             torch.cuda.reset_peak_memory_stats(device)
         for i, update in enumerate([updates[0]] + updates):
             share = schedule.shares(update)[rank]
+            if cuda:
+                torch.cuda.reset_peak_memory_stats(device)
             began = clock()
             if share:
                 trainer.read_share(share, record=False, trains=True)
             read = clock()
+            if share and cuda:
+                memory.append((schedule.reading(share)["largest"], torch.cuda.max_memory_allocated(device)))
             if gpus > 1:
                 sum_gradients(trained)
             if max_norm and max_norm > 0:
@@ -898,6 +931,7 @@ def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
             if i:
                 steps.append(stepped - read)
         peak_gpu = torch.cuda.max_memory_reserved(device) if cuda else None
+        total_bytes = torch.cuda.get_device_properties(device).total_memory if cuda else None
         peak_host = _sessions.peak_resident_bytes()
     finally:
         with torch.no_grad():
@@ -912,11 +946,16 @@ def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
             torch.cuda.empty_cache()
     if gpus > 1:
         parts = [None] * gpus
-        torch.distributed.all_gather_object(parts, points)
-        points = [point for part in parts for point in part]
+        torch.distributed.all_gather_object(parts, (points, memory))
+        points = [point for part, _ in parts for point in part]
+        memory = [point for _, part in parts for point in part]
     step, peak_gpu, peak_host = _most([statistics.median(steps), peak_gpu, peak_host])
+    if total_bytes is not None:
+        # The smallest GPU of the launch bounds the passes
+        total_bytes = -_most([-total_bytes])[0]
     return {"points": points, "step": step, "peak_gpu_bytes": peak_gpu, "peak_host_bytes": peak_host,
-            "coefficients": fit_shares(points)}
+            "coefficients": fit_shares(points), "memory": fit_memory(memory) if memory else None,
+            "total_bytes": total_bytes}
 
 
 def reuse(job, earlier, reused_from: str = ""):
@@ -1027,7 +1066,8 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     kind = recipe.choice_head if recipe.choice_head is not None else HEAD
     set_layers = recipe.set_layers if recipe.set_layers is not None else SET_LAYERS
     per_pass = recipe.candidates_per_pass if recipe.candidates_per_pass is not None else CANDIDATES_PER_PASS
-    pass_tokens = pass_tokens_of(job)
+    # The tokens a pass holds: the person's, else PASS_TOKENS until the plan has measured the memory
+    pass_tokens = overrides.pass_tokens if overrides.pass_tokens is not None else PASS_TOKENS
     chooser = model = None
     if reusing is None:
         model = _load(job, decisions)
@@ -1085,13 +1125,10 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
                                            + (", each over the previous one's output" if n > 1 else ""),
                                  REFERENCE))
     decisions.append(_decide("candidates_per_pass", "per pass", recipe.candidates_per_pass, CANDIDATES_PER_PASS,
-                             lambda n: f"at most {n} candidates read together after their shared texts, which are "
-                                       "read once", REFERENCE))
-    decisions.append(_decide("pass_tokens", "pass tokens", overrides.pass_tokens, PASS_TOKENS,
-                             lambda n: f"at most {n:,} padded tokens a forward pass: a GPU's questions of an update "
-                                       "read together as fit, their shared texts in one pass and their candidates "
-                                       "in passes of several questions; a longer question alone",
-                             "the losses do not depend on it, only the time and the memory"))
+                             lambda n: (f"at most {n} candidates of a question read in one pass" if n is not None
+                                        else "a question's candidates read together as the pass's tokens allow"),
+                             "each candidate reads its question's shared text once a pass (see pass tokens), so "
+                             "only the tokens limit a pass"))
     decisions.append(_decide("none_output", "none output", recipe.none_output, NONE_OUTPUT,
                              lambda on: ("a separate output of the probability that no candidate applies, from the "
                                          "none candidate's state beside the others' largest; above 0.5 the answer is "
@@ -1272,9 +1309,15 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     if first is not None and first.get("shares") is not None and first["shares"]["value"] is not None:
         coefficients = first["shares"]["value"]["coefficients"]
         shares_why = "the first session's, so that the resumed training shares the questions out as it did"
+    passes_why = "as given" if overrides.pass_tokens is not None else "no memory measured: the plan's default"
+    memory_fit = total_bytes = None
     if reusing is not None:
         steps = reusing["steps"]
         coefficients, shares_why = steps["coefficients"], f"the measurements' ({steps['how']})"
+        memory_fit, total_bytes = steps.get("memory"), steps.get("total_bytes")
+        if overrides.pass_tokens is None and memory_fit is not None:
+            pass_tokens = chosen_pass_tokens(memory_fit, total_bytes)
+            passes_why = _passes_text(memory_fit, total_bytes) + "; the measurements'"
         schedule = Schedule(rows, effective, questions, gpus, per_pass, pass_tokens, coefficients)
         estimated = sum(schedule.seconds(u, coefficients) + steps["step_seconds"] for u in range(start_step, total))
         seconds_per_step = estimated / (total - start_step)
@@ -1301,6 +1344,11 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
         chosen = timed_updates(probe, start_step, TIMED_UPDATES if job.timed_steps is None else timed)
         found = time_updates(trainer, probe, chosen)
         coefficients = found["coefficients"]
+        memory_fit, total_bytes = found["memory"], found["total_bytes"]
+        if overrides.pass_tokens is None and memory_fit is not None:
+            pass_tokens = chosen_pass_tokens(memory_fit, total_bytes)
+            passes_why = _passes_text(memory_fit, total_bytes) + f"; fitted to the {len(found['points'])} timed shares"
+            chooser.pass_tokens = pass_tokens
         schedule = Schedule(rows, effective, questions, gpus, per_pass, pass_tokens, coefficients)
         estimated = sum(schedule.seconds(u, coefficients) + found["step"] for u in range(start_step, total))
         seconds_per_step = estimated / (total - start_step)
@@ -1309,9 +1357,15 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
                "tokens" + (", each GPU timing its own share" if gpus > 1 else ""))
         shares_why = f"fitted to the timed shares ({how})"
         time_why = f"{how}; {_priced_text(coefficients, found['step'], gpus)}"
-        timing = _sessions.Timing(seconds_per_step, None, found["peak_gpu_bytes"], found["peak_host_bytes"], None)
+        peak_gpu = found["peak_gpu_bytes"]
+        if memory_fit is not None:
+            # The largest pass of the whole training, by the memory fit, if the timed ones held less
+            largest = max(schedule.reading(share)["largest"] for u in range(start_step, total)
+                          for share in schedule.shares(u) if share)
+            peak_gpu = max(peak_gpu, int(memory_fit["base"] + memory_fit["per_token"] * largest))
+        timing = _sessions.Timing(seconds_per_step, None, peak_gpu, found["peak_host_bytes"], None)
         steps = {"largest_tokens": max(sizes), "coefficients": coefficients, "step_seconds": found["step"],
-                 "how": how}
+                 "how": how, "memory": memory_fit, "total_bytes": total_bytes}
         if milestone_rows is not None and milestone_at:
             sample = milestone_sample(milestone_rows)
             if answering is not None:
@@ -1330,6 +1384,11 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
             estimated += milestone_each * len(milestone_at)
     if trainer is not None:
         trainer.settings["schedule"] = Schedule(rows, effective, questions, gpus, per_pass, pass_tokens, coefficients)
+    decisions.append(Decision(
+        "pass_tokens", "pass tokens", pass_tokens,
+        f"at most {pass_tokens:,} tokens a forward pass holds: a GPU's questions of an update read together as fit, "
+        "their shared texts in one pass and then their candidates, each question's shared text once a pass; a "
+        "longer question alone", passes_why, "user" if overrides.pass_tokens is not None else "auto"))
     decisions.append(Decision(
         "shares", "shares", {"coefficients": coefficients},
         ("one GPU reads every question of an update" if gpus == 1 else

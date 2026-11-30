@@ -41,16 +41,36 @@ def losses_and_gradients(chooser, found, pack: bool):
 
 
 @pytest.mark.parametrize("make", [None, make_sliding_model], ids=["llama", "sliding-window"])
-@pytest.mark.parametrize("per_pass", [2, 8])
-def test_a_pack_gives_the_losses_and_gradients_of_one_question_at_a_time(tokenizer, make, per_pass):
+@pytest.mark.parametrize("per_pass,pass_tokens", [(2, 10_000), (None, 10_000), (None, 30)])
+def test_a_pack_gives_the_losses_and_gradients_of_one_question_at_a_time(tokenizer, make, per_pass, pass_tokens):
     found = encoded(tokenizer)
-    alone, alone_gradients = losses_and_gradients(chooser_of(tokenizer, per_pass=per_pass, make=make), found, False)
+    alone, alone_gradients = losses_and_gradients(chooser_of(tokenizer, per_pass=1, make=make), found, False)
     packed, packed_gradients = losses_and_gradients(
-        chooser_of(tokenizer, per_pass=per_pass, pass_tokens=10_000, make=make), found, True)
+        chooser_of(tokenizer, per_pass=per_pass, pass_tokens=pass_tokens, make=make), found, True)
     assert packed == pytest.approx(alone, abs=1e-5)
     assert set(packed_gradients) == set(alone_gradients) and alone_gradients
     for name, gradient in alone_gradients.items():
         assert torch.allclose(packed_gradients[name], gradient, atol=1e-5), name
+
+
+# Candidates longer than the sliding window of 4, after shared texts longer than it
+LONG = [{**rows(1)[0], "prompt": "the sloth sleeps and the hare runs fast and the sloth sleeps ",
+         "candidates": ["the sloth sleeps and the hare runs", "fast", "the hare runs fast and"]}] + rows(3)
+
+
+@pytest.mark.parametrize("make", [None, make_sliding_model], ids=["llama", "sliding-window"])
+@pytest.mark.parametrize("pass_tokens", [10_000, 30])
+def test_each_candidate_reads_as_its_whole_text_read_alone(tokenizer, make, pass_tokens):
+    """The state of each candidate's last token is the one of reading its shared text and itself as one text, with
+    no cache: the mask lets a candidate see nothing of the others."""
+    found = [_choice.encode(tokenizer, r) for r in LONG]
+    chooser = chooser_of(tokenizer, per_pass=None, pass_tokens=pass_tokens, make=make).eval()
+    with torch.no_grad():
+        packed = chooser.pack_leaves([(r["shared"], r["own"]) for r in found], grad=False)
+        for states, r in zip(packed, found):
+            for state, own in zip(states, r["own"]):
+                whole = chooser.decoder(input_ids=torch.tensor([r["shared"] + own])).last_hidden_state[0, -1]
+                assert torch.allclose(state, whole, atol=1e-5)
 
 
 def test_a_pack_reads_the_questions_without_gradients_as_answering_does(tokenizer):
@@ -61,7 +81,7 @@ def test_a_pack_reads_the_questions_without_gradients_as_answering_does(tokenize
         assert torch.allclose(z, chooser.scores(r["shared"], r["own"], grad=False), atol=1e-5)
 
 
-def test_questions_go_together_as_their_padded_tokens_allow():
+def test_questions_and_candidates_go_together_as_their_tokens_allow():
     def row(shared, *owns):
         return {"shared": [0] * shared, "own": [[0] * n for n in owns]}
 
@@ -69,15 +89,19 @@ def test_questions_go_together_as_their_padded_tokens_allow():
     # Longest first; the 100-token question is longer than the budget and alone
     assert _choice.packs(found, 79) == [[3], [1], [2, 0]]
     assert _choice.packs(found, 1000) == [[3, 1, 2, 0]]
-    share = _choice.CACHE_SHARE
-    assert _choice.passes([[0] * 2, [0] * 3, [0] * 2, [0] * 9], 3, 9 / share) == [[0, 1, 2], [3]]
-    assert _choice.passes([[0] * 2, [0] * 3, [0] * 2], 2, 100) == [[0, 1], [2]]
-    # After a long shared text each candidate reads its copy of the cache: the pass holds as many as fit
-    assert _choice.passes([[0] * 5] * 8, 8, 2048, cached=10_102) == [[0, 1, 2], [3, 4, 5], [6, 7]]
-    assert _choice.passes([[0] * 5] * 8, 8, 2048, cached=180) == [list(range(8))]
-    reading = _choice.pack_reading(found, 4, 79)
-    # Packs: [100], [40], [12, 10 padded to 12]; passes: one for each of the first two, one of the three candidates
-    assert reading == {"tokens": 100 + 1 + 40 + 2 * 1 + 2 * 12 + 3 * 3, "passes": 6, "questions": 4}
+    # A pass holds its questions x (the longest shared text + the longest question's candidate tokens)
+    owns = [[[0] * 2, [0] * 2], [[0] * 3]]
+    assert _choice.candidate_passes(owns, 12, None, 100) == [[(0, [0, 1]), (1, [0])]]
+    assert _choice.candidate_passes(owns, 12, None, 20) == [[(0, [0, 1])], [(1, [0])]]
+    # A question's candidates are split where they do not fit, and per_pass limits them
+    assert _choice.candidate_passes(owns, 12, None, 15) == [[(0, [0])], [(0, [1])], [(1, [0])]]
+    assert _choice.candidate_passes(owns, 12, 1, 100) == [[(0, [0]), (0, [1]), (1, [0])]]
+    # A long shared text: its candidates read after one copy of it, all in one pass
+    assert _choice.candidate_passes([[[0] * 5] * 8], 10_102, None, 32_768) == [[(0, list(range(8)))]]
+    reading = _choice.pack_reading(found, None, 79)
+    # Packs [100], [40], [12, 10 padded to 12]; candidate passes: [1], [1, 1] (2 tokens), [3] and [2, 2] (4 tokens)
+    assert reading == {"tokens": 100 + 1 + 40 + 2 + 2 * 12 + 2 * 4, "passes": 6, "questions": 4,
+                       "largest": 101}
 
 
 def test_an_updates_questions_are_shared_out_by_their_cost():
@@ -118,6 +142,17 @@ def test_a_training_reads_its_shares_in_packs_and_makes_the_same_updates(tokeniz
         if name not in moved_by_rounding:
             assert torch.allclose(a[name], b[name], atol=1e-3), name
     assert packed.plan()["pass_tokens"].value == 10_000 and packed.plan()["pass_tokens"].by == "user"
+
+
+def test_the_passes_are_as_large_as_the_measured_memory_allows():
+    gib = 2**30
+    # 8 GiB and 0.5 GiB per 1,000 tokens of a share's largest pass
+    points = [(t, 8 * gib + t * gib // 2000) for t in (1000, 4000, 10_000)]
+    fit = _choice_job.fit_memory(points)
+    assert fit["base"] == pytest.approx(8 * gib, rel=1e-6) and fit["per_token"] == pytest.approx(gib / 2000, rel=1e-6)
+    # 85% of 24 GiB is 20.4 GiB: 12.4 GiB above the base, 24,800 tokens
+    assert _choice_job.chosen_pass_tokens(fit, 24 * gib) == pytest.approx(24_800, abs=1)
+    assert _choice_job.chosen_pass_tokens({"base": 8 * gib, "per_token": 0.0}, 24 * gib) == _choice_job.PASS_TOKENS
 
 
 def test_the_fit_leaves_out_a_negative_coefficient():

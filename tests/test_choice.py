@@ -193,7 +193,7 @@ def test_a_choice_job_plans_trains_keeps_milestones_and_saves(tokenizer, tmp_pat
                    recipe={"head_only": 2})
     plan = job.plan()
     assert plan["length"].value == 4
-    assert plan["choice_head"].value == "set" and plan["candidates_per_pass"].value == 4
+    assert plan["choice_head"].value == "set" and plan["candidates_per_pass"].value is None
     assert plan["schedule"].value == "ramped_linear" and plan["head_only"].value == 2
     assert plan["milestones"].value["steps"] == [2, 4]
     trainer = job.trainer()
@@ -377,8 +377,8 @@ def test_a_plan_reuses_an_earlier_plans_measurements_without_the_model(tokenizer
     plan = changed.plan(reuse=earlier.to_dict(), reused_from="plan job j1")
     # The same data's updates of four questions priced by the measured coefficients
     measured = earlier.measurements["steps"]
-    schedule = _choice_job.Schedule([_choice.encode(tokenizer, r) for r in rows()], 4, 8, 1, 4,
-                                    _choice_job.PASS_TOKENS, measured["coefficients"])
+    schedule = _choice_job.Schedule([_choice.encode(tokenizer, r) for r in rows()], 4, 8, 1, None,
+                                    plan["pass_tokens"].value, measured["coefficients"])
     expected = [schedule.seconds(u, measured["coefficients"]) + measured["step_seconds"] for u in range(2)]
     assert plan.seconds_per_step == pytest.approx(sum(expected) / 2)
     assert plan["shares"].value == {"coefficients": measured["coefficients"]}
