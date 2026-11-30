@@ -99,21 +99,23 @@ MODEL_DECISIONS = ("loading", "allocator_cap", "weights")
 # The metric of a training group's loss (recipe.train_group_column), named as MLflow stores it: Transformers'
 # MLflow callback writes every character outside these as "_"
 GROUP_LOSS = "loss/{}"
+# The metric of an evaluation group's loss: the evaluation rows' "group", as the milestones' scores group them
+EVAL_GROUP_LOSS = "eval_loss/{}"
 _METRIC_CHARACTERS = re.compile(r"[^0-9A-Za-z_\-\.\ :/]")
 
 
-def group_metric(group: str) -> str:
-    """The metric of a training group's loss, as MLflow stores it."""
-    return _METRIC_CHARACTERS.sub("_", GROUP_LOSS.format(group))
+def group_metric(group: str, pattern: str = GROUP_LOSS) -> str:
+    """The metric of a group's loss (pattern: GROUP_LOSS or EVAL_GROUP_LOSS), as MLflow stores it."""
+    return _METRIC_CHARACTERS.sub("_", pattern.format(group))
 
 
-def check_group_metrics(groups) -> dict:
-    """{group: metric} of the training groups; refused when two groups' metrics are one name."""
+def check_group_metrics(groups, pattern: str = GROUP_LOSS, which: str = "training") -> dict:
+    """{group: metric} of the groups; refused when two groups' metrics are one name."""
     metrics, by_name = {}, {}
     for group in sorted(set(groups)):
-        name = group_metric(group)
+        name = group_metric(group, pattern)
         if name in by_name:
-            raise ValueError(f"the training groups {by_name[name]!r} and {group!r} are both logged as {name!r}: MLflow "
+            raise ValueError(f"the {which} groups {by_name[name]!r} and {group!r} are both logged as {name!r}: MLflow "
                              "takes letters, digits and _ - . : / and spaces in a metric's name, the others written as "
                              "_; give groups that differ in those")
         by_name[name] = group
@@ -159,10 +161,13 @@ def one(batch: list) -> dict:
 class ChoiceTrainer(Trainer):
     """Transformers' Trainer for a chooser (see the module's docstring). settings: rows, eval_rows, head_only,
     effective_batch, learning_rate, head_learning_rate, weight_decay, warmup_steps, config, start (a start_from
-    state or None), start_step, gpus, group_metrics ({group: metric} of the rows' "train_group", or None).
+    state or None), start_step, gpus, group_metrics ({group: metric} of the rows' "train_group", or None),
+    eval_group_metrics ({group: metric} of the evaluation rows' "group", or None).
 
     With group_metrics, each log of the training's loss also logs each group's metric: the mean loss of that group's
-    questions since the last log, summed over the processes; a group without a question since then logs nothing."""
+    questions since the last log, summed over the processes; a group without a question since then logs nothing.
+    With eval_group_metrics, each evaluation also logs each evaluation group's mean loss, every evaluation row
+    counted once over the processes."""
 
     def __init__(self, *args, settings: dict, **kwargs):
         super().__init__(*args, **kwargs)
@@ -170,6 +175,8 @@ class ChoiceTrainer(Trainer):
         self._start_folder = None
         # {group: [sum of the questions' losses, questions]} since the last log
         self._group_losses = {}
+        # {evaluation row: its loss} of the evaluation running
+        self._eval_losses = {}
         # compute_loss divides each question's loss by effective_batch itself
         self.loss_is_scaled_for_ga = True
         if settings["gpus"] > 1:
@@ -238,10 +245,39 @@ class ChoiceTrainer(Trainer):
         super().log(logs, *args, **kwargs)
 
     def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None):
-        row = self.settings["eval_rows"][int(inputs["row"])]
+        index = int(inputs["row"])
+        row = self.settings["eval_rows"][index]
         with torch.no_grad():
             loss = self.model.question_loss(row["shared"], row["own"], row["target"], False, row.get("none"))
+        if self.settings["eval_group_metrics"] is not None:
+            self._eval_losses[index] = float(loss.detach().float())
         return loss.detach(), None, None
+
+    def _eval_group_losses(self) -> dict:
+        """{group: mean loss} of the evaluation that ran, each row once: with several processes the Trainer shares
+        the rows out and may give a process a row again to even the shares, so the rows are gathered by index."""
+        own, self._eval_losses = self._eval_losses, {}
+        if self.settings["gpus"] > 1:
+            parts = [None] * self.settings["gpus"]
+            torch.distributed.all_gather_object(parts, own)
+            own = {index: loss for part in parts for index, loss in part.items()}
+        rows = self.settings["eval_rows"]
+        if len(own) != len(rows):
+            raise RuntimeError(f"the evaluation gave the loss of {len(own)} of its {len(rows)} rows")
+        sums = {}
+        for index, loss in own.items():
+            into = sums.setdefault(rows[index].get("group") or _choice.GROUP, [0.0, 0])
+            into[0] += loss
+            into[1] += 1
+        return {group: total / count for group, (total, count) in sums.items()}
+
+    def evaluation_loop(self, *args, **kwargs):
+        self._eval_losses = {}
+        found = super().evaluation_loop(*args, **kwargs)
+        metrics = self.settings["eval_group_metrics"]
+        if metrics is not None:
+            found.metrics.update({metrics[group]: loss for group, loss in sorted(self._eval_group_losses().items())})
+        return found
 
     def create_optimizer(self, model=None):
         if self.optimizer is None:
@@ -755,6 +791,12 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
             raise ValueError(f"data row {missing}: recipe.train_group_column is {recipe.train_group_column!r}, and the "
                              f"preprocessed row has no group; preprocess the data again with it")
         group_metrics = check_group_metrics(r["train_group"] for r in rows)
+    # The evaluation's loss by group when its rows are grouped; rows without a group are counted as GROUP, as the
+    # milestones' scores count them
+    eval_group_metrics = None
+    if eval_rows is not None and any(r.get("group") for r in eval_rows):
+        eval_group_metrics = check_group_metrics((r.get("group") or _choice.GROUP for r in eval_rows),
+                                                 EVAL_GROUP_LOSS, "evaluation")
     none_output = recipe.none_output if recipe.none_output is not None else NONE_OUTPUT
     if none_output:
         for where, found in (("data", rows), ("eval_data", eval_rows or [])):
@@ -937,7 +979,7 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     settings = {"rows": rows, "eval_rows": eval_rows, "head_only": head_only, "effective_batch": effective,
                 "learning_rate": rate, "head_learning_rate": head_rate, "weight_decay": weight_decay,
                 "warmup_steps": warmup, "config": config, "start": start, "start_step": start_step, "gpus": gpus,
-                "group_metrics": group_metrics}
+                "group_metrics": group_metrics, "eval_group_metrics": eval_group_metrics}
     trainer = None
     if chooser is not None:
         # One process trains on its one GPU: the Trainer's DataParallel would split a question
@@ -951,6 +993,15 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
         value = {"data": report["eval_source"], "rows": len(eval_rows), "every": every}
         evaluation_text = (f"{len(eval_rows):,} questions of {report['eval_source']}, every {every} steps, the loss "
                            "counted as the training's")
+        if eval_group_metrics is not None:
+            counts = {}
+            for r in eval_rows:
+                group = r.get("group") or _choice.GROUP
+                counts[group] = counts.get(group, 0) + 1
+            value["groups"] = eval_group_metrics
+            evaluation_text += ("; the loss of each group logged too: "
+                                + "; ".join(f"{group} ({counts[group]:,} questions) as {metric}"
+                                            for group, metric in eval_group_metrics.items()))
         if job.eval_every is None:
             decisions.append(Decision("evaluation", "evaluation", value, evaluation_text,
                                       f"about {EVALUATIONS} evaluations over the {total} planned steps"))
@@ -1084,6 +1135,20 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
                                   _milestones.spacing_text(total, job.milestones, job.milestone_growth)))
     else:
         decisions.append(Decision("milestones", "milestones", None, "none", "no milestones given"))
+    # An evaluation reads each of its rows once without gradients, as a milestone answers its rows: priced on the
+    # milestones' timing when the training's own weights answer them
+    if eval_rows is not None:
+        priced = milestone is not None and milestone["weights"] == job.method
+        evaluation = next(d for d in decisions if d.name == "evaluation")
+        count = len(range(every, total + 1, every))
+        if priced:
+            each_evaluation = milestone["seconds_per_token"] * sum(map(_choice.tokens_read, eval_rows)) / gpus
+            evaluation.value = {**evaluation.value, "seconds": each_evaluation, "count": count}
+            evaluation.text += (f"; each about {_sessions.duration_text(each_evaluation)}, {count} of them about "
+                                f"{_sessions.duration_text(each_evaluation * count)}, priced as the milestones' "
+                                f"answers by the tokens its rows read" + _rows_shared(gpus))
+        else:
+            evaluation.text += ("; its time not priced: no milestone answered by the training's weights was timed")
     duration = "not timed"
     milestone_seconds = milestone_each * len(milestone_at) if milestone_each is not None and milestone_at else 0.0
     if seconds_per_step is not None:

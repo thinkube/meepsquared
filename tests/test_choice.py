@@ -728,6 +728,36 @@ def test_the_plans_timed_steps_are_not_in_the_first_groups_loss(tokenizer, tmp_p
     assert (first[1] + second[1]) / 2 == pytest.approx(losses[1], abs=1e-3)
 
 
+def test_each_evaluation_groups_loss_is_logged_beside_the_evaluation_loss(tokenizer, tmp_path):
+    # Two groups of the evaluation rows, and a row without one counted as "all", as the milestones count it
+    found = [{**row, "group": "who?" if i < 3 else "not a predicate"} for i, row in enumerate(rows(5))]
+    found.append({k: v for k, v in rows(1)[0].items() if k != "group"})
+    job = make_job(tokenizer, tmp_path, eval_data=write(tmp_path / "eval.jsonl", found), eval_every=2, report_to=[])
+    plan = job.plan()
+    line = plan["evaluation"]
+    assert line.value["groups"] == {"all": "eval_loss/all", "not a predicate": "eval_loss/not a predicate",
+                                    "who?": "eval_loss/who_"}
+    assert "who? (3 questions) as eval_loss/who_" in line.text and "not a predicate (2 questions)" in line.text
+    trainer = job.trainer()
+    job.train()
+    whole = logged(trainer, "eval_loss")
+    parts = {g: logged(trainer, f"eval_loss/{g}") for g in ("who_", "not a predicate", "all")}
+    assert set(whole) == {2, 4} and all(set(v) == {2, 4} for v in parts.values())
+    # The groups' means, weighted by their rows, are the loss over all the rows
+    for step in whole:
+        mean = (3 * parts["who_"][step] + 2 * parts["not a predicate"][step] + parts["all"][step]) / 6
+        assert mean == pytest.approx(whole[step], abs=1e-4)
+
+
+def test_an_evaluation_without_groups_logs_no_group_loss(tokenizer, tmp_path):
+    plain = [{k: v for k, v in row.items() if k != "group"} for row in rows(3)]
+    job = make_job(tokenizer, tmp_path, eval_data=write(tmp_path / "eval.jsonl", plain), eval_every=2, report_to=[])
+    assert "groups" not in job.plan()["evaluation"].value
+    trainer = job.trainer()
+    job.train()
+    assert not any(k.startswith("eval_loss/") for e in trainer.state.log_history for k in e)
+
+
 def test_a_group_without_a_question_in_the_window_logs_nothing(tokenizer, tmp_path):
     # The first four questions (steps 1 and 2) are of one group, the last four of the other
     found = [{**row, "question": "early" if i < 4 else "late"} for i, row in enumerate(rows(8))]

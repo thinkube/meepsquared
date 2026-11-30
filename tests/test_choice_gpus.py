@@ -139,3 +139,36 @@ def test_each_groups_loss_on_two_processes_is_the_one_process_loss(tokenizer, tm
     two = {k: [e[k] for e in logs if k in e] for k in ("loss/even", "loss/odd")}
     for key in one:
         assert two[key] == pytest.approx(one[key], rel=1e-4)
+
+
+def evaluate_groups_in(rank: int, world: int, port: int, tokenizer, folder: str) -> None:
+    """One process of a launch of `world` training with an evaluation by group; process 0 writes the logs."""
+    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world), MASTER_ADDR="127.0.0.1",
+                      MASTER_PORT=str(port))
+    folder = Path(folder)
+    job = make_job(tokenizer, folder, output=f"eval-groups-{world}", eval_data=str(folder / "eval.jsonl"),
+                   eval_every=1, gpus=world, report_to=[], recipe=RECIPE, timed_steps=1)
+    trainer = job.trainer()
+    job.train()
+    if rank == 0:
+        (folder / "eval-group-logs.json").write_text(json.dumps(trainer.state.log_history))
+    torch.distributed.destroy_process_group()
+
+
+def test_each_evaluation_groups_loss_on_two_processes_is_the_one_process_loss(tokenizer, tmp_path):
+    # Five rows: shared out between two processes, one process is given a row again to even the shares, and that
+    # row counts once
+    found = [{**row, "group": "first" if i < 2 else "rest"} for i, row in enumerate(rows(5))]
+    write(tmp_path / "eval.jsonl", found)
+    alone = make_job(tokenizer, tmp_path, output="eval-groups-1", eval_data=str(tmp_path / "eval.jsonl"),
+                     eval_every=1, report_to=[], recipe=RECIPE)
+    trainer = alone.trainer()
+    alone.train()
+    one = {k: [e[k] for e in trainer.state.log_history if k in e] for k in ("eval_loss/first", "eval_loss/rest")}
+    assert all(len(v) == 2 for v in one.values())
+
+    mp.spawn(evaluate_groups_in, args=(2, free_port(), tokenizer, str(tmp_path)), nprocs=2, join=True)
+    logs = json.loads((tmp_path / "eval-group-logs.json").read_text())
+    two = {k: [e[k] for e in logs if k in e] for k in ("eval_loss/first", "eval_loss/rest")}
+    for key in one:
+        assert two[key] == pytest.approx(one[key], rel=1e-4)
