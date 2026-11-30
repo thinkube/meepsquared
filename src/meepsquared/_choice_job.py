@@ -7,13 +7,15 @@ meepsquared._choice).
 The plan reads the rows as preprocessed (encoded once, in a folder keyed by
 what made it), loads the model as an SFT job does, with "lora", "qlora", "fp8" or "nvfp4",
 puts LoRA on the attention projections of the language model (its towers
-left out) and builds the head. Then it times training steps on the
-question the model reads the most tokens of, which also measures the peak
-memory a job should ask for.
+left out) and builds the head. Then it times updates of the data (see
+time_updates), which also measures the peak memory a job should ask for, and
+prices every planned update from them.
 
-Training runs Transformers' Trainer, one question per forward pass,
-effective_batch questions per optimizer step, the rows in the order of the
-data. AdamW updates the adapter at learning_rate and the head at
+Training runs Transformers' Trainer, effective_batch questions per optimizer
+step, the rows in the order of the data. Each GPU's questions of an update
+are read in packs, several questions per forward pass (see
+meepsquared._choice), at most pass_tokens padded tokens a pass. AdamW
+updates the adapter at learning_rate and the head at
 head_learning_rate; the schedule "ramped_linear" multiplies both at
 optimizer step s (from 0) by min(1, (s + 1) / warmup_steps) * (1 - s / total
 steps). For the first head_only questions of the data the adapter is frozen
@@ -22,11 +24,13 @@ a step is the sum of its questions' losses, each divided by effective_batch.
 
 With gpus=N the training is a launch of N processes (torchrun), each on its
 own GPU with its own copy of the model, the adapter and the head, made equal
-at the start. Each process reads every N-th question of the data, so an
-update's effective_batch questions are shared out, effective_batch / N to
-each; before the optimizer step the gradients of the adapter and the head are
-summed among the processes (sum_gradients), and each process then makes the
-same step: the update is the one a single GPU makes from the same questions.
+at the start. An update's effective_batch questions are shared out among the
+processes by their cost (Schedule): the costliest first, each to the process
+with the least so far, so the step, which waits for the slowest process, is
+as short as the questions allow. Before the optimizer step the gradients of
+the adapter and the head are summed among the processes (sum_gradients), and
+each process then makes the same step: the update is the one a single GPU
+makes from the same questions, whichever process read which.
 A milestone's rows are shared out the same way and its answers gathered.
 
 A checkpoint holds the adapter, the head, the optimizer, the scheduler and the
@@ -42,7 +46,6 @@ Milestones save the adapter and the head apart and, with milestone_eval,
 answer its rows: each row's top candidate, and the count of right ones.
 """
 
-import dataclasses
 import datetime
 import functools
 import json
@@ -90,9 +93,14 @@ SEED = 42
 REFERENCE = "the setting of the reference choice training on Gemma 4 E4B"
 # The format of the measurements a choice plan keeps for a later plan to reuse (measured_key): raised when what the
 # time of a step or the memory depends on changes in Meep², so that measurements of other code are not reused
-MEASUREMENTS = 2
+MEASUREMENTS = 3
 # The times the plan sums the gradients among the GPUs to time it, after one to warm up
 TIMED_SUMS = 5
+# The padded tokens one forward pass reads at most (overrides.pass_tokens): several short questions are read
+# together, a longer one alone
+PASS_TOKENS = 2048
+# The updates the plan times (see time_updates), after one to warm up
+TIMED_UPDATES = 12
 # The lines of the plan that need the model loaded, which a plan reusing measurements takes from the plan that
 # measured them: what they depend on is in the measurements' key
 MODEL_DECISIONS = ("loading", "allocator_cap", "weights")
@@ -152,10 +160,74 @@ class Questions(torch.utils.data.Dataset):
 
 
 def one(batch: list) -> dict:
-    """A batch of one question, as it is."""
+    """A batch of one item, as it is."""
     if len(batch) != 1:
-        raise ValueError(f"a choice batch is one question, not {len(batch)}")
+        raise ValueError(f"a choice batch is one item, not {len(batch)}")
     return batch[0]
+
+
+class Shares(torch.utils.data.Dataset):
+    """The training's items: item k is process k % gpus's share of update k // gpus, as the Trainer's data loader
+    gives every gpus-th item to each process."""
+
+    def __init__(self, updates: int, gpus: int):
+        self.updates, self.gpus = updates, gpus
+
+    def __len__(self) -> int:
+        return self.updates * self.gpus
+
+    def __getitem__(self, k: int) -> dict:
+        return {"update": k // self.gpus, "share": k % self.gpus}
+
+
+def cost_of(reading: dict, coefficients: dict) -> float:
+    """The seconds a process takes to read a share (see _choice.pack_reading) and its backward pass, by the plan's
+    fitted coefficients: per 1,000 padded tokens, per forward pass, per question, and per share."""
+    return (coefficients["tokens"] * reading["tokens"] / 1000 + coefficients["passes"] * reading["passes"]
+            + coefficients["questions"] * reading["questions"] + coefficients["share"])
+
+
+# Before any update is timed, the shares are balanced by the padded tokens they read
+BY_TOKENS = {"tokens": 1.0, "passes": 0.0, "questions": 0.0, "share": 0.0}
+
+
+class Schedule:
+    """Which questions each process reads at each update: update u's questions are positions u * effective_batch on,
+    row position % rows, shared out among the gpus processes by their cost alone (cost_of of each question read
+    alone), the costliest first, each to the process with the least so far, ties to the lower position and the
+    lower process. Every process makes the same schedule."""
+
+    def __init__(self, rows: list, effective: int, questions: int, gpus: int, per_pass: int, pass_tokens: int,
+                 coefficients: dict):
+        self.rows, self.effective, self.questions, self.gpus = rows, effective, questions, gpus
+        self.per_pass, self.pass_tokens, self.coefficients = per_pass, pass_tokens, coefficients
+        self.single = [cost_of(_choice.pack_reading([r], per_pass, pass_tokens), coefficients) for r in rows]
+
+    @property
+    def updates(self) -> int:
+        return math.ceil(self.questions / self.effective)
+
+    def positions(self, update: int) -> range:
+        return range(update * self.effective, min((update + 1) * self.effective, self.questions))
+
+    def shares(self, update: int) -> list:
+        """The positions each process reads at `update`, in order of position."""
+        positions = list(self.positions(update))
+        found = [[] for _ in range(self.gpus)]
+        load = [0.0] * self.gpus
+        for p in sorted(positions, key=lambda p: (-self.single[p % len(self.rows)], p)):
+            g = min(range(self.gpus), key=lambda g: (load[g], g))
+            found[g].append(p)
+            load[g] += self.single[p % len(self.rows)]
+        return [sorted(share) for share in found]
+
+    def reading(self, positions: list) -> dict:
+        return _choice.pack_reading([self.rows[p % len(self.rows)] for p in positions], self.per_pass,
+                                    self.pass_tokens)
+
+    def seconds(self, update: int, coefficients: dict) -> float:
+        """The slowest process's share of the update, by the coefficients."""
+        return max(cost_of(self.reading(share), coefficients) for share in self.shares(update) if share)
 
 
 class ChoiceTrainer(Trainer):
@@ -200,25 +272,45 @@ class ChoiceTrainer(Trainer):
             self._sum_gradients()
         return super()._get_grad_norm(model, grad_norm=grad_norm)
 
-    def training_step(self, model, inputs, num_items_in_batch=None):
-        # The Trainer logs the mean over the processes of each one's loss, the sum of its questions' losses each
-        # divided by effective_batch; times the number of processes, the mean over the update's questions
-        return super().training_step(model, inputs, num_items_in_batch) * self.settings["gpus"]
-
-    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+    def read_share(self, positions: list, record: bool = True, trains=None) -> torch.Tensor:
+        """Read the questions at `positions` in packs and run each pack's backward pass: the sum of their losses,
+        each divided by effective_batch, detached. A question before head_only trains the head alone; trains
+        True reads every one with the adapter training (the plan's timing). record: add each question's loss to
+        its training group's."""
         s = self.settings
         chooser = self.model
-        row = (s["eval_rows"] if inputs["eval"] else s["rows"])[int(inputs["row"])]
-        trains = int(inputs["position"]) >= s["head_only"]
-        for p in chooser.adapter():
-            p.requires_grad_(trains)
-        loss = chooser.question_loss(row["shared"], row["own"], row["target"], trains, row.get("none"))
-        if s["group_metrics"] is not None:
-            totals = self._group_losses.setdefault(row["train_group"], [0.0, 0])
-            totals[0] = totals[0] + loss.detach().float()
-            totals[1] += 1
-        loss = loss / s["effective_batch"]
-        return (loss, None) if return_outputs else loss
+        rows = s["rows"]
+        total = torch.zeros((), device=chooser.device)
+        flags = [(p >= s["head_only"]) if trains is None else trains for p in positions]
+        for flag in (False, True):
+            chosen = [rows[p % len(rows)] for p, f in zip(positions, flags) if f == flag]
+            if not chosen:
+                continue
+            for p in chooser.adapter():
+                p.requires_grad_(flag)
+            for pack in _choice.packs(chosen, chooser.pass_tokens):
+                found = [chosen[i] for i in pack]
+                losses = chooser.pack_losses(found, flag)
+                if record and s["group_metrics"] is not None:
+                    for row, loss in zip(found, losses):
+                        totals = self._group_losses.setdefault(row["train_group"], [0.0, 0])
+                        totals[0] = totals[0] + loss.detach().float()
+                        totals[1] += 1
+                loss = torch.stack(losses).sum() / s["effective_batch"]
+                self.accelerator.backward(loss)
+                total = total + loss.detach()
+        return total
+
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        s = self.settings
+        rank = torch.distributed.get_rank() if s["gpus"] > 1 else 0
+        if int(inputs["share"]) != rank:
+            raise RuntimeError(f"process {rank} was given process {int(inputs['share'])}'s share of update "
+                               f"{int(inputs['update'])}: the data loader no longer gives every gpus-th item to each")
+        model.train()
+        # The Trainer logs the mean over the processes of each one's loss, the sum of its questions' losses each
+        # divided by effective_batch; times the number of processes, the mean over the update's questions
+        return self.read_share(s["schedule"].shares(int(inputs["update"]))[rank]) * s["gpus"]
 
     def _gathered_group_losses(self) -> dict:
         """{group: [loss sum, questions]} since the last log, summed over the processes; then cleared."""
@@ -588,21 +680,30 @@ def measured_key(job) -> dict:
             "none_output": recipe.none_output if recipe.none_output is not None else NONE_OUTPUT,
             "candidates_per_pass": (recipe.candidates_per_pass if recipe.candidates_per_pass is not None
                                     else CANDIDATES_PER_PASS),
+            "pass_tokens": pass_tokens_of(job),
             "gpus": gpus_of(job)}
+
+
+def pass_tokens_of(job) -> int:
+    return job.overrides.pass_tokens if job.overrides.pass_tokens is not None else PASS_TOKENS
 
 
 KEY_NAMES = {"format": "Meep²'s measurement format", "model": "the model", "method": "the method",
              "attention": "the attention", "rank": "the LoRA rank", "targets": "the LoRA targets", "head": "the head",
              "set_layers": "the set layers", "none_output": "the none output",
-             "candidates_per_pass": "the candidates per pass", "gpus": "the number of GPUs"}
+             "candidates_per_pass": "the candidates per pass", "pass_tokens": "the tokens per forward pass",
+             "gpus": "the number of GPUs"}
 
 
-def _shared_text(effective: int, gpus: int, sync: float) -> str:
-    """How the questions of a step are priced, for the plan's line "time"."""
+def _priced_text(coefficients: dict, step: float, gpus: int) -> str:
+    """How every planned update is priced, for the plan's line "time"."""
+    c = coefficients
+    share = (f"{c['tokens']:.3f} s per 1,000 padded tokens read, {c['passes']:.3f} s per forward pass, "
+             f"{c['questions']:.3f} s per question and {c['share']:.3f} s per share, fitted to the timed shares")
     if gpus == 1:
-        return f"{effective} questions a step, the adapter training in each"
-    return (f"{effective} questions a step, {effective // gpus} on each of the {gpus} GPUs at once, the adapter "
-            f"training in each, and {sync:.2f} s to sum the gradients among them, timed")
+        return f"each update priced from the tokens and passes its questions read: {share}; and {step:.2f} s for the step"
+    return (f"each update priced at its slowest GPU's share, from the tokens and passes the share's questions read: "
+            f"{share}; and {step:.2f} s to sum the gradients among the GPUs and step")
 
 
 def _rows_shared(gpus: int) -> str:
@@ -708,6 +809,115 @@ def _time_sums(chooser) -> float:
     return statistics.median(times)
 
 
+def timed_updates(schedule: Schedule, first: int, count: int) -> list:
+    """The updates the plan times, from `first` on: the one holding the question of the most tokens read, the one
+    whose slowest share reads the most padded tokens, and others spread over the updates' slowest shares, ordered by
+    those tokens; `count` in all when there are as many."""
+    updates = range(first, schedule.updates)
+    rows = schedule.rows
+    tokens = {u: max(schedule.reading(share)["tokens"] for share in schedule.shares(u) if share) for u in updates}
+    largest = max(updates, key=lambda u: (max(_choice.tokens_read(rows[p % len(rows)])
+                                              for p in schedule.positions(u)), -u))
+    ordered = sorted(updates, key=lambda u: (tokens[u], u))
+    candidates = [ordered[-1]] + [ordered[min(len(ordered) - 1, int((i + 0.5) * len(ordered) / count))]
+                                  for i in range(count)]
+    chosen = [largest]
+    for u in candidates:
+        if len(chosen) >= count:
+            break
+        if u not in chosen:
+            chosen.append(u)
+    return chosen
+
+
+def fit_shares(points: list) -> dict:
+    """The coefficients of cost_of fitted by least squares to timed shares ((reading, seconds) each). A coefficient
+    the fit makes negative is left out (0) and the rest fitted again, so that no share is priced below its parts."""
+    names = ["tokens", "passes", "questions", "share"]
+    kept = list(names)
+    while True:
+        rows = [[(r["tokens"] / 1000 if n == "tokens" else 1.0 if n == "share" else r[n]) for n in kept]
+                for r, _ in points]
+        found = torch.linalg.lstsq(torch.tensor(rows, dtype=torch.float64),
+                                   torch.tensor([[t] for _, t in points], dtype=torch.float64)).solution
+        values = dict(zip(kept, (float(v) for v in found[:, 0])))
+        negative = [n for n in kept if values[n] < 0]
+        if not negative:
+            return {n: values.get(n, 0.0) for n in names}
+        kept.remove(negative[0])
+
+
+def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
+    """Time the updates: each process reads its share of each (Schedule) and runs its backward passes, the adapter
+    training, and the gradients are summed, clipped and stepped by an optimizer of the trainer's kind; one update
+    before them warms up. The trained weights, their gradients and the RNG states are put back after.
+
+    Returns "points", every process's (reading, seconds) of each timed share; "step", the median seconds of summing,
+    clipping and the optimizer's step, the slowest process's; "peak_gpu_bytes" and "peak_host_bytes", the most any
+    process held; "coefficients", fit_shares of the points."""
+    from meepsquared import _sessions
+
+    chooser = trainer.model
+    device = chooser.device
+    cuda = device.type == "cuda"
+    gpus = trainer.settings["gpus"]
+    rank = torch.distributed.get_rank() if gpus > 1 else 0
+    trained = list(chooser.trainable().values())
+    kept = [p.detach().clone() for p in trained]
+    cpu_rng = torch.random.get_rng_state()
+    cuda_rng = torch.cuda.get_rng_state_all() if cuda else None
+    optimizer = torch.optim.AdamW(trained, lr=trainer.args.learning_rate)
+    max_norm = trainer.args.max_grad_norm
+
+    def clock() -> float:
+        if cuda:
+            torch.cuda.synchronize(device)
+        return time.perf_counter()
+
+    points, steps = [], []
+    chooser.train()
+    try:
+        if cuda:
+            torch.cuda.reset_peak_memory_stats(device)
+        for i, update in enumerate([updates[0]] + updates):
+            share = schedule.shares(update)[rank]
+            began = clock()
+            if share:
+                trainer.read_share(share, record=False, trains=True)
+            read = clock()
+            if gpus > 1:
+                sum_gradients(trained)
+            if max_norm and max_norm > 0:
+                torch.nn.utils.clip_grad_norm_(trained, max_norm)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            stepped = clock()
+            if i and share:
+                points.append((schedule.reading(share), read - began))
+            if i:
+                steps.append(stepped - read)
+        peak_gpu = torch.cuda.max_memory_reserved(device) if cuda else None
+        peak_host = _sessions.peak_resident_bytes()
+    finally:
+        with torch.no_grad():
+            for parameter, saved in zip(trained, kept):
+                parameter.copy_(saved)
+                parameter.grad = None
+        del optimizer
+        torch.random.set_rng_state(cpu_rng)
+        if cuda_rng is not None:
+            torch.cuda.set_rng_state_all(cuda_rng)
+        if cuda:
+            torch.cuda.empty_cache()
+    if gpus > 1:
+        parts = [None] * gpus
+        torch.distributed.all_gather_object(parts, points)
+        points = [point for part in parts for point in part]
+    step, peak_gpu, peak_host = _most([statistics.median(steps), peak_gpu, peak_host])
+    return {"points": points, "step": step, "peak_gpu_bytes": peak_gpu, "peak_host_bytes": peak_host,
+            "coefficients": fit_shares(points)}
+
+
 def reuse(job, earlier, reused_from: str = ""):
     """The plan of `job` with the measurements of the earlier plan, without loading the model or measuring (see
     TrainingJob.plan). MeasureAgain when they do not hold: what they depend on changed (measured_key); the data's
@@ -767,7 +977,6 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     if effective % gpus:
         raise ValueError(f"effective_batch {effective} is not shared out evenly among {gpus} GPUs: give a multiple of "
                          f"{gpus}")
-    each = effective // gpus
     if reusing is None:
         join_launch(gpus)
     elif int(os.environ.get("WORLD_SIZE", 1)) > 1:
@@ -817,6 +1026,7 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     kind = recipe.choice_head if recipe.choice_head is not None else HEAD
     set_layers = recipe.set_layers if recipe.set_layers is not None else SET_LAYERS
     per_pass = recipe.candidates_per_pass if recipe.candidates_per_pass is not None else CANDIDATES_PER_PASS
+    pass_tokens = pass_tokens_of(job)
     chooser = model = None
     if reusing is None:
         model = _load(job, decisions)
@@ -833,7 +1043,7 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
         device = next(decoder.parameters()).device
         torch.manual_seed(SEED)
         head = _choice.build_head(decoder.config.hidden_size, kind, set_layers, none_output).to(device)
-        chooser = _choice.Chooser(peft, decoder, head, kind, per_pass, tokenizer.pad_token_id)
+        chooser = _choice.Chooser(peft, decoder, head, kind, per_pass, tokenizer.pad_token_id, pass_tokens)
         if gpus > 1:
             # The adapter's initial weights are drawn at random on each process: process 0's are every process's
             import torch.distributed as dist
@@ -874,8 +1084,13 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
                                            + (", each over the previous one's output" if n > 1 else ""),
                                  REFERENCE))
     decisions.append(_decide("candidates_per_pass", "per pass", recipe.candidates_per_pass, CANDIDATES_PER_PASS,
-                             lambda n: f"{n} candidates read together after the shared text, which is read once",
-                             REFERENCE))
+                             lambda n: f"at most {n} candidates read together after their shared texts, which are "
+                                       "read once", REFERENCE))
+    decisions.append(_decide("pass_tokens", "pass tokens", overrides.pass_tokens, PASS_TOKENS,
+                             lambda n: f"at most {n:,} padded tokens a forward pass: a GPU's questions of an update "
+                                       "read together as fit, their shared texts in one pass and their candidates "
+                                       "in passes of several questions; a longer question alone",
+                             "the losses do not depend on it, only the time and the memory"))
     decisions.append(_decide("none_output", "none output", recipe.none_output, NONE_OUTPUT,
                              lambda on: ("a separate output of the probability that no candidate applies, from the "
                                          "none candidate's state beside the others' largest; above 0.5 the answer is "
@@ -921,12 +1136,12 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     weight_decay = recipe.weight_decay if recipe.weight_decay is not None else WEIGHT_DECAY
     max_grad_norm = recipe.max_grad_norm if recipe.max_grad_norm is not None else MAX_GRAD_NORM
     decisions.append(_decide("effective_batch", "batch", recipe.effective_batch, EFFECTIVE_BATCH,
-                             lambda n: f"{n} questions per update, one per forward pass", REFERENCE))
+                             lambda n: f"{n} questions per update", REFERENCE))
     decisions.append(_decide("gpus", "GPUs", job.gpus, 1,
                              lambda n: "one" if n == 1 else
                              f"{n}, each with its own copy of the model: each update's {effective} questions shared "
-                             f"out, {effective // n} to each, and the gradients of the adapter and the head summed "
-                             "among them before the step, the update one GPU makes",
+                             "out among them by their cost (see shares), and the gradients of the adapter and the "
+                             "head summed among them before the step, the update one GPU makes",
                              "no gpus given", "as given"))
     decisions.append(Decision("order", "order", "data", "the rows in the order of the data, not shuffled",
                               "the data is written in the order to train"))
@@ -964,7 +1179,7 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
 
     # The trainer, built only with the model; its arguments are built either way, and say where it reports
     args = {"output_dir": output, "per_device_train_batch_size": 1, "per_device_eval_batch_size": 1,
-            "gradient_accumulation_steps": each, "max_steps": total, "learning_rate": rate,
+            "gradient_accumulation_steps": 1, "max_steps": total, "learning_rate": rate,
             "weight_decay": weight_decay, "max_grad_norm": max_grad_norm, "optim": "adamw_torch", "logging_steps": 1,
             "remove_unused_columns": False, "label_names": [], "train_sampling_strategy": "sequential",
             "bf16": False, "fp16": False, "use_cpu": not cuda, "dataloader_num_workers": 0}
@@ -979,13 +1194,15 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     settings = {"rows": rows, "eval_rows": eval_rows, "head_only": head_only, "effective_batch": effective,
                 "learning_rate": rate, "head_learning_rate": head_rate, "weight_decay": weight_decay,
                 "warmup_steps": warmup, "config": config, "start": start, "start_step": start_step, "gpus": gpus,
-                "group_metrics": group_metrics, "eval_group_metrics": eval_group_metrics}
+                "group_metrics": group_metrics, "eval_group_metrics": eval_group_metrics,
+                # Balanced by tokens until the plan has timed updates (see shares below)
+                "schedule": Schedule(rows, effective, questions, gpus, per_pass, pass_tokens, BY_TOKENS)}
     trainer = None
     if chooser is not None:
         # One process trains on its one GPU: the Trainer's DataParallel would split a question
         if training_args.n_gpu > 1:
             training_args._n_gpu = 1
-        trainer = ChoiceTrainer(model=chooser, args=training_args, train_dataset=Questions(len(rows), questions),
+        trainer = ChoiceTrainer(model=chooser, args=training_args, train_dataset=Shares(total, gpus),
                                 eval_dataset=(Questions(len(eval_rows), len(eval_rows), evaluation=True)
                                               if eval_rows is not None else None),
                                 data_collator=one, processing_class=tokenizer, settings=settings)
@@ -1042,22 +1259,25 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
             milestone_rows, _ = _choice.read_encoded(job.milestone_eval, tokenizer, "milestone_eval", target=False,
                                                      right=True, none=none_output)
 
-    # The time per step, and the memory, from steps timed on the question of the most tokens read and on the median
-    # one, each step priced on the line through the two at the mean question; reusing measurements, the measured
-    # steps' times priced on the line at this data's mean question
+    # The time per step, and the memory: updates of the data timed (time_updates), and every planned update priced
+    # at its slowest share by the coefficients fitted to them, plus the step; reusing measurements, their
+    # coefficients price this data's updates
     timed = job.timed_steps if job.timed_steps is not None else TIMED_STEPS
     seconds_per_step = estimated = timing = None
     milestone_each = None
     milestone_timing = ""
     steps = milestone = memory = None
+    coefficients, shares_why = BY_TOKENS, "no update timed: the shares balanced by the padded tokens they read"
+    if first is not None and first.get("shares") is not None and first["shares"]["value"] is not None:
+        coefficients = first["shares"]["value"]["coefficients"]
+        shares_why = "the first session's, so that the resumed training shares the questions out as it did"
     if reusing is not None:
         steps = reusing["steps"]
-        per_question = _sessions.on_the_line(steps["median_tokens"], steps["median_seconds"], steps["largest_tokens"],
-                                             steps["largest_seconds"], statistics.mean(sizes))
-        seconds_per_step = per_question * each + steps["sync_seconds"]
-        estimated = seconds_per_step * (total - start_step)
-        time_why = (f"{steps['how']}; each question priced on the line through the two at this data's mean, "
-                    f"{statistics.mean(sizes):,.0f} tokens, {_shared_text(effective, gpus, steps['sync_seconds'])}")
+        coefficients, shares_why = steps["coefficients"], f"the measurements' ({steps['how']})"
+        schedule = Schedule(rows, effective, questions, gpus, per_pass, pass_tokens, coefficients)
+        estimated = sum(schedule.seconds(u, coefficients) + steps["step_seconds"] for u in range(start_step, total))
+        seconds_per_step = estimated / (total - start_step)
+        time_why = f"{steps['how']}; {_priced_text(coefficients, steps['step_seconds'], gpus)}"
         memory = reusing["memory"]
         if milestone_rows is not None and milestone_at:
             milestone = reusing.get("milestone")
@@ -1076,35 +1296,21 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     elif not cuda and job.timed_steps is None:
         time_why = "the model is not on a CUDA GPU; timed_steps set by hand times the steps there too"
     else:
-        largest = max(range(len(rows)), key=lambda i: (sizes[i], len(rows[i]["own"])))
-        median = sorted(range(len(rows)), key=lambda i: sizes[i])[len(rows) // 2]
-
-        def inputs_of(row, device_):
-            # A question past head_only: the adapter trains, the most a question holds
-            return {"row": row, "position": head_only, "eval": False}
-
-        timing = _sessions.time_steps(trainer, largest, 1, timed, None, inputs_of)
-        small = timing
-        if sizes[median] != sizes[largest]:
-            small = _sessions.time_steps(trainer, median, 1, timed, None, inputs_of)
-        # With several GPUs every one times the same questions at once, and the slowest one's times count
-        largest_seconds, median_seconds, peak_gpu_each, peak_host_each = _most(
-            [timing.step_seconds, small.step_seconds, timing.peak_gpu_bytes, timing.peak_host_bytes])
-        timing = dataclasses.replace(timing, step_seconds=largest_seconds, peak_gpu_bytes=peak_gpu_each,
-                                     peak_host_bytes=peak_host_each)
-        sync = _most([_time_sums(chooser)])[0] if gpus > 1 else 0.0
-        per_question = _sessions.on_the_line(sizes[median], median_seconds, sizes[largest], largest_seconds,
-                                             statistics.mean(sizes))
-        seconds_per_step = per_question * each + sync
-        estimated = seconds_per_step * (total - start_step)
-        how = (f"the median of {timed} steps of one question timed after {_sessions.TIMING_WARMUP} to warm up, on the "
-               f"question of the most tokens read, {sizes[largest]:,} tokens and {len(rows[largest]['own'])} "
-               f"candidates, and on the median one, {sizes[median]:,} tokens"
-               + (f", on each of the {gpus} GPUs at once, the slowest one's" if gpus > 1 else ""))
-        time_why = (f"{how}; each question priced on the line through the two at the mean, "
-                    f"{statistics.mean(sizes):,.0f} tokens, {_shared_text(effective, gpus, sync)}")
-        steps = {"largest_tokens": sizes[largest], "largest_seconds": largest_seconds,
-                 "median_tokens": sizes[median], "median_seconds": median_seconds, "sync_seconds": sync, "how": how}
+        probe = trainer.settings["schedule"]
+        chosen = timed_updates(probe, start_step, TIMED_UPDATES if job.timed_steps is None else timed)
+        found = time_updates(trainer, probe, chosen)
+        coefficients = found["coefficients"]
+        schedule = Schedule(rows, effective, questions, gpus, per_pass, pass_tokens, coefficients)
+        estimated = sum(schedule.seconds(u, coefficients) + found["step"] for u in range(start_step, total))
+        seconds_per_step = estimated / (total - start_step)
+        how = (f"{len(found['points'])} shares of {len(chosen)} updates of the data timed after one to warm up, the "
+               f"adapter training, among them the update of the question of the most tokens read, {max(sizes):,} "
+               "tokens" + (", each GPU timing its own share" if gpus > 1 else ""))
+        shares_why = f"fitted to the timed shares ({how})"
+        time_why = f"{how}; {_priced_text(coefficients, found['step'], gpus)}"
+        timing = _sessions.Timing(seconds_per_step, None, found["peak_gpu_bytes"], found["peak_host_bytes"], None)
+        steps = {"largest_tokens": max(sizes), "coefficients": coefficients, "step_seconds": found["step"],
+                 "how": how}
         if milestone_rows is not None and milestone_at:
             sample = milestone_sample(milestone_rows)
             if answering is not None:
@@ -1121,6 +1327,14 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
             milestone = {"weights": answering_method, "seconds_per_token": answered / sample_tokens,
                          "how": f"timed on {len(sample)} rows of {sample_tokens:,} tokens"}
             estimated += milestone_each * len(milestone_at)
+    if trainer is not None:
+        trainer.settings["schedule"] = Schedule(rows, effective, questions, gpus, per_pass, pass_tokens, coefficients)
+    decisions.append(Decision(
+        "shares", "shares", {"coefficients": coefficients},
+        ("one GPU reads every question of an update" if gpus == 1 else
+         f"each update's {effective} questions shared out among the {gpus} GPUs by their cost alone, the costliest "
+         "first, each to the GPU with the least so far: the step waits for the slowest share, and the update is the "
+         "same whichever GPU reads which question"), shares_why))
     if job.milestones is not None:
         what = f"the adapter and the head saved apart in {output}/{_milestones.FOLDER}/step-<N>"
         if milestone_rows is not None:

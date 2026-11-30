@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from transformers import LlamaConfig, LlamaForCausalLM, TrainerCallback
+from transformers import Gemma3ForCausalLM, Gemma3TextConfig, LlamaConfig, LlamaForCausalLM, TrainerCallback
 
 import meepsquared as m2
 from meepsquared import _choice, _choice_job, _sessions, cli
@@ -63,14 +63,27 @@ def write(path: Path, found: list) -> str:
     return str(path)
 
 
-def chooser_of(tokenizer, kind="set", per_pass=2):
-    model = make_model(tokenizer)
+def make_sliding_model(tokenizer):
+    """A random two-layer Gemma 3 on the CPU whose first layer attends over the last 4 tokens only, as Gemma's
+    sliding-window layers do over their last 1,024, and keeps only those in its cache."""
+    torch.manual_seed(0)
+    config = Gemma3TextConfig(vocab_size=len(tokenizer), hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                              num_attention_heads=4, num_key_value_heads=2, head_dim=8, sliding_window=4,
+                              layer_types=["sliding_attention", "full_attention"], max_position_embeddings=128,
+                              pad_token_id=tokenizer.pad_token_id)
+    model = Gemma3ForCausalLM(config)
+    model._meepsquared = {"padding_free": True, "liger": False}
+    return model
+
+
+def chooser_of(tokenizer, kind="set", per_pass=2, pass_tokens=None, make=None):
+    model = (make or make_model)(tokenizer)
     peft = MeepLanguageModel.get_peft_model(model, r=4, lora_alpha=8, lora_dropout=0.0,
                                             target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
                                             use_gradient_checkpointing=False, fused_lora=False, compile_layers=False)
     decoder = peft.get_base_model().get_decoder()
     head = _choice.build_head(decoder.config.hidden_size, kind)
-    return _choice.Chooser(peft, decoder, head, kind, per_pass, tokenizer.pad_token_id)
+    return _choice.Chooser(peft, decoder, head, kind, per_pass, tokenizer.pad_token_id, pass_tokens)
 
 
 def make_job(tokenizer, tmp_path, output="out", data=None, **fields):
@@ -362,8 +375,13 @@ def test_a_plan_reuses_an_earlier_plans_measurements_without_the_model(tokenizer
     changed = make_job(tokenizer, tmp_path, milestones=0.25, milestone_eval=milestone_eval, report_to=[],
                        recipe={"effective_batch": 4, "learning_rate": 5e-3})
     plan = changed.plan(reuse=earlier.to_dict(), reused_from="plan job j1")
-    # The same data's mean question, four of them a step instead of two
-    assert plan.seconds_per_step == pytest.approx(2 * earlier.seconds_per_step)
+    # The same data's updates of four questions priced by the measured coefficients
+    measured = earlier.measurements["steps"]
+    schedule = _choice_job.Schedule([_choice.encode(tokenizer, r) for r in rows()], 4, 8, 1, 4,
+                                    _choice_job.PASS_TOKENS, measured["coefficients"])
+    expected = [schedule.seconds(u, measured["coefficients"]) + measured["step_seconds"] for u in range(2)]
+    assert plan.seconds_per_step == pytest.approx(sum(expected) / 2)
+    assert plan["shares"].value == {"coefficients": measured["coefficients"]}
     assert plan["length"].value == 2 and plan["learning_rate"].value == 5e-3
     assert plan["milestones"].value["steps"] == [1, 2]
     assert plan["milestones"].value["seconds"] == pytest.approx(earlier["milestones"].value["seconds"])

@@ -24,12 +24,23 @@ text before the marker is the shared text, and each candidate followed by the
 text after the marker is that candidate's own. The score of a candidate comes
 from the final hidden state of the last token of shared + own.
 
-Reading (Chooser.leaves): the shared tokens are read once with the cache on;
-the cache is copied for each group of candidates_per_pass candidates, which
-are read after it, right-padded. When training, the shared reading and each
-group's reading run under torch.utils.checkpoint (non-reentrant), so both are
-read again in the backward pass instead of keeping their activations. The
-language model runs under bf16 autocast on a GPU; the head runs in float32.
+Reading (Chooser.pack_leaves): several questions are read together, a pack.
+Their shared texts are read in one forward pass with the cache on,
+left-padded to the longest, each from position 0: the real tokens of every
+question end at the same place, so a candidate read after them is next to
+its shared text, and a sliding-window layer, which keeps the last tokens of
+the cache, keeps the real ones. The candidates of the pack are then read in
+passes of at most candidates_per_pass candidates, of one question or of
+several, each after its own question's row of the cache, right-padded, at the
+positions after its shared text. pack_tokens and passes say which questions
+and candidates go together: a pass reads at most pass_tokens padded tokens,
+and a question longer than that is read alone. A candidate's score does not
+depend on what it is read with: the masks keep each candidate to its own
+shared text and itself, so a pack gives the losses one question at a time
+gives, up to float rounding. When training, the shared reading and each
+pass run under torch.utils.checkpoint (non-reentrant), so both are read again
+in the backward pass instead of keeping their activations. The language
+model runs under bf16 autocast on a GPU; the head runs in float32.
 
 The head ("set", the set head, or "scalar"): a LayerNorm and a
 linear score; "set" adds an attention over the candidates of the question,
@@ -221,6 +232,52 @@ def tokens_read(row: dict) -> int:
 
 # The head and the model
 
+def packs(rows: list, pass_tokens: int) -> list:
+    """The questions `rows` (encoded rows) in packs read together (see the module's docstring), as lists of their
+    indices: the rows taken in order of their shared texts' length, longest first, each pack as many as fit in
+    pass_tokens once left-padded to its longest; a row longer than pass_tokens is a pack alone."""
+    order = sorted(range(len(rows)), key=lambda i: -len(rows[i]["shared"]))
+    found = []
+    for i in order:
+        if found and (len(found[-1]) + 1) * len(rows[found[-1][0]]["shared"]) <= pass_tokens:
+            found[-1].append(i)
+        else:
+            found.append([i])
+    return found
+
+
+def passes(owns: list, per_pass: int, pass_tokens: int) -> list:
+    """The candidates `owns` (each candidate's own tokens, in the order read) in passes, as lists of their indices:
+    consecutive candidates, at most per_pass in a pass and at most pass_tokens tokens once right-padded to its
+    longest; a candidate longer than that is a pass alone."""
+    found, width = [], 0
+    for i, own in enumerate(owns):
+        wider = max(width, len(own))
+        if found and len(found[-1]) < per_pass and (len(found[-1]) + 1) * wider <= pass_tokens:
+            found[-1].append(i)
+            width = wider
+        else:
+            found.append([i])
+            width = len(own)
+    return found
+
+
+def pack_reading(rows: list, per_pass: int, pass_tokens: int) -> dict:
+    """What reading the questions `rows` in packs costs (see packs and passes): "tokens", the padded tokens of all
+    the forward passes; "passes", the forward passes; "questions". The plan prices a GPU's share of an update by
+    these."""
+    tokens = count = 0
+    for pack in packs(rows, pass_tokens):
+        longest = len(rows[pack[0]]["shared"])
+        tokens += longest * len(pack)
+        count += 1
+        owns = [o for i in pack for o in rows[i]["own"]]
+        for group in passes(owns, per_pass, pass_tokens):
+            tokens += len(group) * max(len(owns[c]) for c in group)
+            count += 1
+    return {"tokens": tokens, "passes": count, "questions": len(rows)}
+
+
 def set_attention_name(layer: int) -> str:
     """The module name of the set head's attention layer `layer` (1-based): the first keeps the name a saved state of
     one layer has."""
@@ -353,12 +410,14 @@ class Chooser(nn.Module):
     by their PEFT names, in named_parameters() order.
     """
 
-    def __init__(self, peft, decoder, head: nn.ModuleDict, kind: str, per_pass: int, pad_id: int):
+    def __init__(self, peft, decoder, head: nn.ModuleDict, kind: str, per_pass: int, pad_id: int,
+                 pass_tokens: Optional[int] = None):
         super().__init__()
         self.peft = peft
         self.head = head
         object.__setattr__(self, "decoder", decoder)
-        self.kind, self.per_pass, self.pad_id = kind, per_pass, pad_id
+        # pass_tokens None: one question per pack, each pass at most per_pass candidates
+        self.kind, self.per_pass, self.pad_id, self.pass_tokens = kind, per_pass, pad_id, pass_tokens
         self.adapter_names = [n for n, p in peft.named_parameters() if p.requires_grad]
         if not self.adapter_names:
             raise ValueError("the adapter has no trainable parameters: no module matched the LoRA targets")
@@ -389,49 +448,92 @@ class Chooser(nn.Module):
         """The loss of one question (see question_loss)."""
         return self.question_loss(shared, own, target, grad, none)
 
-    def _suffix(self, cache, prefix_len: int, own: list) -> torch.Tensor:
-        """The last states of the candidates `own`, read after the shared cache."""
+    def _pass(self, cache, pads: list, lengths: list, items: list) -> torch.Tensor:
+        """The last states of the candidates `items` ((row of the cache, own tokens) each), read after their rows
+        of the shared cache (see the module's docstring)."""
         import copy
 
         device = self.device
         c = copy.copy(cache)
         c.layers = [copy.copy(layer) for layer in cache.layers]
-        c.batch_repeat_interleave(len(own))
-        width = max(map(len, own))
-        x = torch.tensor([o + [self.pad_id] * (width - len(o)) for o in own], device=device)
-        m = torch.tensor([[1] * (prefix_len + len(o)) + [0] * (width - len(o)) for o in own], device=device)
-        h = self.decoder(input_ids=x, attention_mask=m, past_key_values=c, use_cache=True).last_hidden_state
-        return h[torch.arange(len(own), device=device), torch.tensor([len(o) - 1 for o in own], device=device)]
+        c.batch_select_indices(torch.tensor([b for b, _ in items], device=device))
+        width = max(len(o) for _, o in items)
+        x = torch.tensor([o + [self.pad_id] * (width - len(o)) for _, o in items], device=device)
+        m = torch.tensor([[0] * pads[b] + [1] * (lengths[b] + len(o)) + [0] * (width - len(o)) for b, o in items],
+                         device=device)
+        position = torch.tensor([[lengths[b] + j for j in range(width)] for b, _ in items], device=device)
+        h = self.decoder(input_ids=x, attention_mask=m, position_ids=position, past_key_values=c,
+                         use_cache=True).last_hidden_state
+        return h[torch.arange(len(items), device=device), torch.tensor([len(o) - 1 for _, o in items], device=device)]
 
-    def leaves(self, shared: list, own: list, grad: bool) -> torch.Tensor:
-        """The last state of each candidate's reading, the shared text read once (see the module's docstring)."""
+    def pack_leaves(self, questions: list, grad: bool) -> list:
+        """The last state of each candidate's reading, for each of the questions ((shared, own) each) read together
+        as one pack (see the module's docstring): one tensor of its candidates' states for each question."""
         from torch.utils.checkpoint import checkpoint
 
         device = self.device
+        lengths = [len(shared) for shared, _ in questions]
+        longest = max(lengths)
+        pads = [longest - n for n in lengths]
+        x = torch.tensor([[self.pad_id] * p + shared for p, (shared, _) in zip(pads, questions)], device=device)
+        m = torch.tensor([[0] * p + [1] * n for p, n in zip(pads, lengths)], device=device)
+        position = torch.tensor([[0] * p + list(range(n)) for p, n in zip(pads, lengths)], device=device)
         holder = []
 
         def prefix(*_):
-            out = self.decoder(input_ids=torch.tensor([shared], device=device), use_cache=True)
+            out = self.decoder(input_ids=x, attention_mask=m, position_ids=position, use_cache=True)
             holder[:] = [out.past_key_values]
             return tuple(t for layer in out.past_key_values.layers for t in (layer.keys, layer.values)
                          if t is not None)
 
-        if grad:  # the shared text is read again in the backward pass, not kept
+        if grad:  # the shared texts are read again in the backward pass, not kept
             dummy = torch.zeros(1, requires_grad=True, device=device)
             checkpoint(prefix, dummy, use_reentrant=False)
         else:
             prefix()
         cache = holder[0]
+        items = [(b, own) for b, (_, owns) in enumerate(questions) for own in owns]
+        if self.pass_tokens is not None:
+            groups = passes([o for _, o in items], self.per_pass, self.pass_tokens)
+        else:
+            # Each question's candidates apart, per_pass at a time
+            groups, start = [], 0
+            for _, owns in questions:
+                groups += [list(range(c, min(c + self.per_pass, start + len(owns))))
+                           for c in range(start, start + len(owns), self.per_pass)]
+                start += len(owns)
         parts = []
-        for s in range(0, len(own), self.per_pass):
-            group = own[s:s + self.per_pass]
+        for group in groups:
+            chosen = [items[i] for i in group]
             if grad:
                 tensors = [t for layer in cache.layers for t in (layer.keys, layer.values) if t is not None]
-                parts.append(checkpoint(lambda *_, g=group: self._suffix(cache, len(shared), g), *tensors,
+                parts.append(checkpoint(lambda *_, g=chosen: self._pass(cache, pads, lengths, g), *tensors,
                                         use_reentrant=False))
             else:
-                parts.append(self._suffix(cache, len(shared), group))
-        return torch.cat(parts)
+                parts.append(self._pass(cache, pads, lengths, chosen))
+        states = torch.cat(parts)
+        sizes = [len(owns) for _, owns in questions]
+        return list(states.split(sizes))
+
+    def leaves(self, shared: list, own: list, grad: bool) -> torch.Tensor:
+        """The last state of each candidate's reading of one question (a pack of one)."""
+        return self.pack_leaves([(shared, own)], grad)[0]
+
+    def pack_outputs(self, questions: list, grad: bool) -> list:
+        """The head's (scores, states) of each of the questions ((shared, own) each), read as one pack."""
+        device = self.device
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            if grad:
+                found = self.pack_leaves(questions, grad=True)
+            else:
+                with torch.no_grad():
+                    found = self.pack_leaves(questions, grad=False)
+        return [outputs(self.head, leaves) for leaves in found]
+
+    def pack_losses(self, rows: list, grad: bool) -> list:
+        """The loss of each of the encoded rows (see choice_loss), read as one pack."""
+        found = self.pack_outputs([(r["shared"], r["own"]) for r in rows], grad)
+        return [choice_loss(self.head, z, states, r["target"], r.get("none")) for (z, states), r in zip(found, rows)]
 
     def outputs(self, shared: list, own: list, grad: bool) -> tuple:
         """The head's (scores, states) of the candidates of one question (see outputs); with grad False, the model

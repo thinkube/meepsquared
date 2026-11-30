@@ -82,8 +82,9 @@ def test_two_processes_make_the_updates_one_makes(tokenizer, tmp_path):
         largest = float((two[name] - one[name]).abs().max())
         assert largest < 1e-3, f"{name}: differs by up to {largest:.3g}"
     plan = {d["name"]: d for d in json.loads((tmp_path / "plan.json").read_text())["decisions"]}
-    assert plan["gpus"]["value"] == 2 and "2 to each" in plan["gpus"]["text"]
-    assert "2 on each of the 2 GPUs at once" in plan["duration"]["reason"]
+    assert plan["gpus"]["value"] == 2 and "shared out among them by their cost" in plan["gpus"]["text"]
+    assert "each update priced at its slowest GPU's share" in plan["duration"]["reason"]
+    assert "each GPU timing its own share" in plan["shares"]["reason"]
 
 
 def test_a_job_on_two_gpus_is_launched_as_two_processes(tokenizer, tmp_path):
@@ -103,7 +104,7 @@ def test_the_update_is_shared_out_evenly(tokenizer, tmp_path, monkeypatch):
 
 def test_measurements_on_one_gpu_are_not_reused_for_two(tokenizer, tmp_path):
     earlier = make_job(tokenizer, tmp_path, timed_steps=1, report_to=[], recipe=RECIPE).plan()
-    assert earlier["gpus"].text == "one" and earlier.measurements["steps"]["sync_seconds"] == 0.0
+    assert earlier["gpus"].text == "one" and earlier.measurements["key"]["gpus"] == 1
     with pytest.raises(m2.MeasureAgain, match="the number of GPUs changed"):
         make_job(tokenizer, tmp_path, gpus=2, report_to=[], recipe=RECIPE).plan(reuse=earlier)
 
