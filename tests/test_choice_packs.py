@@ -144,15 +144,23 @@ def test_a_training_reads_its_shares_in_packs_and_makes_the_same_updates(tokeniz
     assert packed.plan()["pass_tokens"].value == 10_000 and packed.plan()["pass_tokens"].by == "user"
 
 
-def test_the_passes_are_as_large_as_the_measured_memory_allows():
-    gib = 2**30
-    # 8 GiB and 0.5 GiB per 1,000 tokens of a share's largest pass
-    points = [(t, 8 * gib + t * gib // 2000) for t in (1000, 4000, 10_000)]
-    fit = _choice_job.fit_memory(points)
-    assert fit["base"] == pytest.approx(8 * gib, rel=1e-6) and fit["per_token"] == pytest.approx(gib / 2000, rel=1e-6)
-    # 85% of 24 GiB is 20.4 GiB: 12.4 GiB above the base, 24,800 tokens
-    assert _choice_job.chosen_pass_tokens(fit, 24 * gib) == pytest.approx(24_800, abs=1)
-    assert _choice_job.chosen_pass_tokens({"base": 8 * gib, "per_token": 0.0}, 24 * gib) == _choice_job.PASS_TOKENS
+def test_the_plan_halves_the_passes_until_the_timed_updates_fit(tokenizer, tmp_path, monkeypatch):
+    real = _choice_job.time_updates
+    tried = []
+
+    def time_updates(trainer, schedule, updates):
+        tried.append(schedule.pass_tokens)
+        # Passes above 4,096 tokens do not fit
+        return None if schedule.pass_tokens > 4096 else real(trainer, schedule, updates)
+
+    monkeypatch.setattr(_choice_job, "time_updates", time_updates)
+    plan = make_job(tokenizer, tmp_path, timed_steps=1, report_to=[]).plan()
+    assert tried == [16384, 8192, 4096]
+    assert plan["pass_tokens"].value == 4096 and plan["pass_tokens"].by == "auto"
+    assert "(16,384, 8,192 did not)" in plan["pass_tokens"].reason
+    monkeypatch.setattr(_choice_job, "time_updates", lambda trainer, schedule, updates: None)
+    with pytest.raises(RuntimeError, match="passes of 512 tokens did not fit the GPU's memory, nor any of 16,384"):
+        make_job(tokenizer, tmp_path, output="none", timed_steps=1, report_to=[]).plan()
 
 
 def test_the_fit_leaves_out_a_negative_coefficient():

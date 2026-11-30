@@ -96,12 +96,12 @@ REFERENCE = "the setting of the reference choice training on Gemma 4 E4B"
 MEASUREMENTS = 4
 # The times the plan sums the gradients among the GPUs to time it, after one to warm up
 TIMED_SUMS = 5
-# The tokens a forward pass holds at most (overrides.pass_tokens, see meepsquared._choice) while the plan times
-# updates, and when it times none; the plan then chooses it from the memory it measured (MEMORY_USE)
+# The tokens a forward pass holds at most (overrides.pass_tokens, see meepsquared._choice) when the plan times no
+# update; timing them, the plan tries PASS_TOKENS_FIRST and halves it until every timed update fits the GPUs'
+# memory, the update of the training's largest pass first, down to PASS_TOKENS_LEAST
 PASS_TOKENS = 4096
-# The share of the GPU's memory the passes may fill, by the memory measured as it grows with a pass's tokens; the
-# rest is the allocator's and the other processes' on the GPU
-MEMORY_USE = 0.85
+PASS_TOKENS_FIRST = 16384
+PASS_TOKENS_LEAST = 512
 # The updates the plan times (see time_updates), after one to warm up
 TIMED_UPDATES = 12
 # The lines of the plan that need the model loaded, which a plan reusing measurements takes from the plan that
@@ -687,41 +687,11 @@ def measured_key(job) -> dict:
             "gpus": gpus_of(job)}
 
 
-def fit_memory(points: list) -> dict:
-    """The memory a share takes as it grows with the most tokens one of its passes holds: {"base", "per_token"} by
-    least squares over the timed shares ((largest pass's tokens, peak bytes) each); a slope the fit makes negative is
-    0 and the base the largest peak."""
-    if len({t for t, _ in points}) < 2:
-        return {"base": float(max(b for _, b in points)), "per_token": 0.0}
-    found = torch.linalg.lstsq(torch.tensor([[float(t), 1.0] for t, _ in points], dtype=torch.float64),
-                               torch.tensor([[float(b)] for _, b in points], dtype=torch.float64)).solution
-    per_token, base = float(found[0, 0]), float(found[1, 0])
-    if per_token < 0:
-        return {"base": float(max(b for _, b in points)), "per_token": 0.0}
-    return {"base": base, "per_token": per_token}
-
-
-def chosen_pass_tokens(fit: dict, total_bytes: int) -> int:
-    """The most tokens a pass may hold so that a share's memory, by the fit, stays within MEMORY_USE of the GPU's
-    total_bytes; at least PASS_TOKENS's when the memory does not grow with them."""
-    room = MEMORY_USE * total_bytes - fit["base"]
-    if fit["per_token"] <= 0:
-        return PASS_TOKENS
-    return max(1, int(room / fit["per_token"]))
-
-
 KEY_NAMES = {"format": "Meep²'s measurement format", "model": "the model", "method": "the method",
              "attention": "the attention", "rank": "the LoRA rank", "targets": "the LoRA targets", "head": "the head",
              "set_layers": "the set layers", "none_output": "the none output",
              "candidates_per_pass": "the candidates per pass", "pass_tokens": "the tokens per forward pass",
              "gpus": "the number of GPUs"}
-
-
-def _passes_text(fit: dict, total_bytes: int) -> str:
-    """How the plan chose the tokens a pass holds, for the plan's line "pass tokens"."""
-    return (f"the memory of a share measured as {fit['base'] / 2**30:.2f} GiB and {fit['per_token'] * 1000 / 2**30:.3f} "
-            f"GiB per 1,000 tokens of its largest pass, filling {MEMORY_USE:.0%} of the GPU's "
-            f"{total_bytes / 2**30:.1f} GiB")
 
 
 def _priced_text(coefficients: dict, step: float, gpus: int) -> str:
@@ -840,18 +810,22 @@ def _time_sums(chooser) -> float:
 
 
 def timed_updates(schedule: Schedule, first: int, count: int) -> list:
-    """The updates the plan times, from `first` on: the one holding the question of the most tokens read, the one
-    whose slowest share reads the most padded tokens, and others spread over the updates' slowest shares, ordered by
-    those tokens; `count` in all when there are as many."""
+    """The updates the plan times, from `first` on: first the one whose share holds the largest pass (see
+    _choice.pack_reading), then the one holding the question of the most tokens read, the one whose slowest share
+    reads the most padded tokens, and others spread over the updates' slowest shares, ordered by those tokens;
+    `count` in all when there are as many."""
     updates = range(first, schedule.updates)
     rows = schedule.rows
     tokens = {u: max(schedule.reading(share)["tokens"] for share in schedule.shares(u) if share) for u in updates}
     largest = max(updates, key=lambda u: (max(_choice.tokens_read(rows[p % len(rows)])
                                               for p in schedule.positions(u)), -u))
+    widest = max(updates, key=lambda u: (max(schedule.reading(share)["largest"] for share in schedule.shares(u)
+                                             if share), -u))
     ordered = sorted(updates, key=lambda u: (tokens[u], u))
-    candidates = [ordered[-1]] + [ordered[min(len(ordered) - 1, int((i + 0.5) * len(ordered) / count))]
-                                  for i in range(count)]
-    chosen = [largest]
+    candidates = [largest, ordered[-1]] + [ordered[min(len(ordered) - 1, int((i + 0.5) * len(ordered) / count))]
+                                           for i in range(count)]
+    # The update of the training's largest pass first: it is the one that may not fit
+    chosen = [widest]
     for u in candidates:
         if len(chosen) >= count:
             break
@@ -880,7 +854,8 @@ def fit_shares(points: list) -> dict:
 def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
     """Time the updates: each process reads its share of each (Schedule) and runs its backward passes, the adapter
     training, and the gradients are summed, clipped and stepped by an optimizer of the trainer's kind; one update
-    before them warms up. The trained weights, their gradients and the RNG states are put back after.
+    before them warms up. The trained weights, their gradients and the RNG states are put back after. None when a
+    share did not fit a GPU's memory: every process learns it before the gradients are summed, and stops.
 
     Returns "points", every process's (reading, seconds) of each timed share; "step", the median seconds of summing,
     clipping and the optimizer's step, the slowest process's; "peak_gpu_bytes" and "peak_host_bytes", the most any
@@ -904,21 +879,23 @@ def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
             torch.cuda.synchronize(device)
         return time.perf_counter()
 
-    points, steps, memory = [], [], []
+    points, steps = [], []
     chooser.train()
     try:
         if cuda:
             torch.cuda.reset_peak_memory_stats(device)
         for i, update in enumerate([updates[0]] + updates):
             share = schedule.shares(update)[rank]
-            if cuda:
-                torch.cuda.reset_peak_memory_stats(device)
             began = clock()
+            short = False
             if share:
-                trainer.read_share(share, record=False, trains=True)
+                try:
+                    trainer.read_share(share, record=False, trains=True)
+                except torch.OutOfMemoryError:
+                    short = True
+            if _most([1.0 if short else 0.0])[0]:
+                return None
             read = clock()
-            if share and cuda:
-                memory.append((schedule.reading(share)["largest"], torch.cuda.max_memory_allocated(device)))
             if gpus > 1:
                 sum_gradients(trained)
             if max_norm and max_norm > 0:
@@ -931,7 +908,6 @@ def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
             if i:
                 steps.append(stepped - read)
         peak_gpu = torch.cuda.max_memory_reserved(device) if cuda else None
-        total_bytes = torch.cuda.get_device_properties(device).total_memory if cuda else None
         peak_host = _sessions.peak_resident_bytes()
     finally:
         with torch.no_grad():
@@ -939,6 +915,8 @@ def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
                 parameter.copy_(saved)
                 parameter.grad = None
         del optimizer
+        for p in chooser.adapter():
+            p.requires_grad_(True)
         torch.random.set_rng_state(cpu_rng)
         if cuda_rng is not None:
             torch.cuda.set_rng_state_all(cuda_rng)
@@ -946,16 +924,11 @@ def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
             torch.cuda.empty_cache()
     if gpus > 1:
         parts = [None] * gpus
-        torch.distributed.all_gather_object(parts, (points, memory))
-        points = [point for part, _ in parts for point in part]
-        memory = [point for _, part in parts for point in part]
+        torch.distributed.all_gather_object(parts, points)
+        points = [point for part in parts for point in part]
     step, peak_gpu, peak_host = _most([statistics.median(steps), peak_gpu, peak_host])
-    if total_bytes is not None:
-        # The smallest GPU of the launch bounds the passes
-        total_bytes = -_most([-total_bytes])[0]
     return {"points": points, "step": step, "peak_gpu_bytes": peak_gpu, "peak_host_bytes": peak_host,
-            "coefficients": fit_shares(points), "memory": fit_memory(memory) if memory else None,
-            "total_bytes": total_bytes}
+            "coefficients": fit_shares(points)}
 
 
 def reuse(job, earlier, reused_from: str = ""):
@@ -1309,15 +1282,12 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     if first is not None and first.get("shares") is not None and first["shares"]["value"] is not None:
         coefficients = first["shares"]["value"]["coefficients"]
         shares_why = "the first session's, so that the resumed training shares the questions out as it did"
-    passes_why = "as given" if overrides.pass_tokens is not None else "no memory measured: the plan's default"
-    memory_fit = total_bytes = None
+    passes_why = "as given" if overrides.pass_tokens is not None else "no update timed: the plan's default"
     if reusing is not None:
         steps = reusing["steps"]
         coefficients, shares_why = steps["coefficients"], f"the measurements' ({steps['how']})"
-        memory_fit, total_bytes = steps.get("memory"), steps.get("total_bytes")
-        if overrides.pass_tokens is None and memory_fit is not None:
-            pass_tokens = chosen_pass_tokens(memory_fit, total_bytes)
-            passes_why = _passes_text(memory_fit, total_bytes) + "; the measurements'"
+        if overrides.pass_tokens is None:
+            pass_tokens, passes_why = steps["pass_tokens"], f"the measurements': {steps['passes_why']}"
         schedule = Schedule(rows, effective, questions, gpus, per_pass, pass_tokens, coefficients)
         estimated = sum(schedule.seconds(u, coefficients) + steps["step_seconds"] for u in range(start_step, total))
         seconds_per_step = estimated / (total - start_step)
@@ -1340,15 +1310,30 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     elif not cuda and job.timed_steps is None:
         time_why = "the model is not on a CUDA GPU; timed_steps set by hand times the steps there too"
     else:
-        probe = trainer.settings["schedule"]
-        chosen = timed_updates(probe, start_step, TIMED_UPDATES if job.timed_steps is None else timed)
-        found = time_updates(trainer, probe, chosen)
-        coefficients = found["coefficients"]
-        memory_fit, total_bytes = found["memory"], found["total_bytes"]
-        if overrides.pass_tokens is None and memory_fit is not None:
-            pass_tokens = chosen_pass_tokens(memory_fit, total_bytes)
-            passes_why = _passes_text(memory_fit, total_bytes) + f"; fitted to the {len(found['points'])} timed shares"
+        # The largest passes the GPUs' memory holds: the person's, or from PASS_TOKENS_FIRST halved until every
+        # timed update fits, the one of the training's largest pass first
+        tried = []
+        pass_tokens = overrides.pass_tokens if overrides.pass_tokens is not None else PASS_TOKENS_FIRST
+        while True:
             chooser.pass_tokens = pass_tokens
+            probe = Schedule(rows, effective, questions, gpus, per_pass, pass_tokens, BY_TOKENS)
+            chosen = timed_updates(probe, start_step, TIMED_UPDATES if job.timed_steps is None else timed)
+            found = time_updates(trainer, probe, chosen)
+            if found is not None:
+                break
+            tried.append(pass_tokens)
+            if overrides.pass_tokens is not None or pass_tokens // 2 < PASS_TOKENS_LEAST:
+                raise RuntimeError(f"passes of {pass_tokens:,} tokens did not fit the GPU's memory"
+                                   + (": lower overrides.pass_tokens" if overrides.pass_tokens is not None else
+                                      f", nor any of {', '.join(f'{t:,}' for t in tried)}"))
+            pass_tokens //= 2
+            if cuda:
+                torch.cuda.empty_cache()
+        if overrides.pass_tokens is None:
+            passes_why = (f"the largest of {PASS_TOKENS_FIRST:,} halved that the timed updates fit, the one of the "
+                          "training's largest pass first" + (f" ({', '.join(f'{t:,}' for t in tried)} did not)"
+                                                             if tried else ""))
+        coefficients = found["coefficients"]
         schedule = Schedule(rows, effective, questions, gpus, per_pass, pass_tokens, coefficients)
         estimated = sum(schedule.seconds(u, coefficients) + found["step"] for u in range(start_step, total))
         seconds_per_step = estimated / (total - start_step)
@@ -1357,15 +1342,9 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
                "tokens" + (", each GPU timing its own share" if gpus > 1 else ""))
         shares_why = f"fitted to the timed shares ({how})"
         time_why = f"{how}; {_priced_text(coefficients, found['step'], gpus)}"
-        peak_gpu = found["peak_gpu_bytes"]
-        if memory_fit is not None:
-            # The largest pass of the whole training, by the memory fit, if the timed ones held less
-            largest = max(schedule.reading(share)["largest"] for u in range(start_step, total)
-                          for share in schedule.shares(u) if share)
-            peak_gpu = max(peak_gpu, int(memory_fit["base"] + memory_fit["per_token"] * largest))
-        timing = _sessions.Timing(seconds_per_step, None, peak_gpu, found["peak_host_bytes"], None)
+        timing = _sessions.Timing(seconds_per_step, None, found["peak_gpu_bytes"], found["peak_host_bytes"], None)
         steps = {"largest_tokens": max(sizes), "coefficients": coefficients, "step_seconds": found["step"],
-                 "how": how, "memory": memory_fit, "total_bytes": total_bytes}
+                 "how": how, "pass_tokens": pass_tokens, "passes_why": passes_why}
         if milestone_rows is not None and milestone_at:
             sample = milestone_sample(milestone_rows)
             if answering is not None:
