@@ -246,14 +246,23 @@ def packs(rows: list, pass_tokens: int) -> list:
     return found
 
 
-def passes(owns: list, per_pass: int, pass_tokens: int) -> list:
-    """The candidates `owns` (each candidate's own tokens, in the order read) in passes, as lists of their indices:
-    consecutive candidates, at most per_pass in a pass and at most pass_tokens tokens once right-padded to its
+# A candidate pass reads, for each of its candidates, a copy of its question's shared cache and its own tokens; it
+# reads at most CACHE_SHARE times pass_tokens of them. Measured on Gemma 4 12B QLoRA on an RTX 3090 (24 GB), the
+# question of 10,107 tokens read 2 candidates a pass at a peak of 12.43 GiB, 4 at 16.55 GiB, and 8 ran out of memory;
+# at the default pass_tokens, 2,048, it reads 3
+CACHE_SHARE = 16
+
+
+def passes(owns: list, per_pass: int, pass_tokens: int, cached: int = 0) -> list:
+    """The candidates `owns` (each candidate's own tokens, in the order read) after a shared cache of `cached`
+    tokens, in passes, as lists of their indices: consecutive candidates, at most per_pass in a pass, and at most
+    CACHE_SHARE * pass_tokens tokens read, each candidate's copy of the cache and its own tokens right-padded to the
     longest; a candidate longer than that is a pass alone."""
     found, width = [], 0
     for i, own in enumerate(owns):
         wider = max(width, len(own))
-        if found and len(found[-1]) < per_pass and (len(found[-1]) + 1) * wider <= pass_tokens:
+        if (found and len(found[-1]) < per_pass
+                and (len(found[-1]) + 1) * (cached + wider) <= CACHE_SHARE * pass_tokens):
             found[-1].append(i)
             width = wider
         else:
@@ -272,7 +281,7 @@ def pack_reading(rows: list, per_pass: int, pass_tokens: int) -> dict:
         tokens += longest * len(pack)
         count += 1
         owns = [o for i in pack for o in rows[i]["own"]]
-        for group in passes(owns, per_pass, pass_tokens):
+        for group in passes(owns, per_pass, pass_tokens, longest):
             tokens += len(group) * max(len(owns[c]) for c in group)
             count += 1
     return {"tokens": tokens, "passes": count, "questions": len(rows)}
@@ -494,7 +503,7 @@ class Chooser(nn.Module):
         cache = holder[0]
         items = [(b, own) for b, (_, owns) in enumerate(questions) for own in owns]
         if self.pass_tokens is not None:
-            groups = passes([o for _, o in items], self.per_pass, self.pass_tokens)
+            groups = passes([o for _, o in items], self.per_pass, self.pass_tokens, longest)
         else:
             # Each question's candidates apart, per_pass at a time
             groups, start = [], 0

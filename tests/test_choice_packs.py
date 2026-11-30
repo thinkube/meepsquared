@@ -69,8 +69,12 @@ def test_questions_go_together_as_their_padded_tokens_allow():
     # Longest first; the 100-token question is longer than the budget and alone
     assert _choice.packs(found, 79) == [[3], [1], [2, 0]]
     assert _choice.packs(found, 1000) == [[3, 1, 2, 0]]
-    assert _choice.passes([[0] * 2, [0] * 3, [0] * 2, [0] * 9], 3, 9) == [[0, 1, 2], [3]]
+    share = _choice.CACHE_SHARE
+    assert _choice.passes([[0] * 2, [0] * 3, [0] * 2, [0] * 9], 3, 9 / share) == [[0, 1, 2], [3]]
     assert _choice.passes([[0] * 2, [0] * 3, [0] * 2], 2, 100) == [[0, 1], [2]]
+    # After a long shared text each candidate reads its copy of the cache: the pass holds as many as fit
+    assert _choice.passes([[0] * 5] * 8, 8, 2048, cached=10_102) == [[0, 1, 2], [3, 4, 5], [6, 7]]
+    assert _choice.passes([[0] * 5] * 8, 8, 2048, cached=180) == [list(range(8))]
     reading = _choice.pack_reading(found, 4, 79)
     # Packs: [100], [40], [12, 10 padded to 12]; passes: one for each of the first two, one of the three candidates
     assert reading == {"tokens": 100 + 1 + 40 + 2 * 1 + 2 * 12 + 3 * 3, "passes": 6, "questions": 4}
