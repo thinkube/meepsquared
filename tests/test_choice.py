@@ -610,28 +610,54 @@ class Recorded:
         self.updates.append(fields)
 
 
+def milestone_rows(count: int) -> list:
+    """Rows of two groups, "even" and "odd", whose candidate 0 is the right one."""
+    return [{"right": [True, False], "group": "even" if i % 2 == 0 else "odd"} for i in range(count)]
+
+
 def test_a_milestones_progress_is_written_as_it_answers_and_at_most_every_progress_seconds(tmp_path):
     now = [0.0]
     status = Recorded()
-    progress = _choice_job.MilestoneProgress(tmp_path, 40, 9, 0, 1, status, "2026-11-26T12:00:00+00:00",
-                                             clock=lambda: now[0])
-    assert status.updates == [{"milestone_running": {"step": 40, "answered": 0, "rows": 9,
+    progress = _choice_job.MilestoneProgress(tmp_path, 40, milestone_rows(9), 0, 1, status,
+                                             "2026-11-26T12:00:00+00:00", clock=lambda: now[0])
+    assert status.updates == [{"milestone_running": {"step": 40, "answered": 0, "rows": 9, "groups": {},
                                                      "started_at": "2026-11-26T12:00:00+00:00"}}]
-    progress(1)
+    progress(1, 0)
     now[0] = _choice_job.PROGRESS_SECONDS
-    progress(2)
+    progress(2, 1)
     assert [u["milestone_running"]["answered"] for u in status.updates] == [0, 2]
+    # Row 0 (even) answered right, row 1 (odd) wrong
+    assert status.updates[-1]["milestone_running"]["groups"] == {"even": {"right": 1, "of": 1},
+                                                                 "odd": {"right": 0, "of": 1}}
+
+
+def test_rows_without_a_group_are_counted_as_all(tmp_path):
+    status = Recorded()
+    progress = _choice_job.MilestoneProgress(tmp_path, 3, [{"right": [False, True]}] * 2, 0, 1, status, "t",
+                                             clock=lambda: 0.0)
+    progress.every = 0.0
+    progress(1, 1)
+    progress(2, 0)
+    assert status.updates[-1]["milestone_running"]["groups"] == {"all": {"right": 1, "of": 2}}
 
 
 def test_with_several_processes_the_progress_is_the_sum_of_their_counts(tmp_path):
     now = [0.0]
     status = Recorded()
-    first = _choice_job.MilestoneProgress(tmp_path, 7, 10, 0, 2, status, "t", clock=lambda: now[0])
-    second = _choice_job.MilestoneProgress(tmp_path, 7, 10, 1, 2, None, "t", clock=lambda: now[0])
-    now[0] = _choice_job.PROGRESS_SECONDS
-    second(4)
-    first(3)
-    assert status.updates[-1]["milestone_running"]["answered"] == 7 and len(status.updates) == 2
+    found = milestone_rows(10)
+    first = _choice_job.MilestoneProgress(tmp_path, 7, found, 0, 2, status, "t", clock=lambda: now[0])
+    second = _choice_job.MilestoneProgress(tmp_path, 7, found, 1, 2, None, "t", clock=lambda: now[0])
+    # The second process answers rows 1, 3, 5 and 7 (odd), the first rows 0, 2 and 4 (even); each answers candidate
+    # 0 but for its last row. Each answer comes PROGRESS_SECONDS after the last, so each is written.
+    for answered, best in ((1, 0), (2, 0), (3, 0), (4, 1)):
+        now[0] += _choice_job.PROGRESS_SECONDS
+        second(answered, best)
+    for answered, best in ((1, 0), (2, 0), (3, 1)):
+        now[0] += _choice_job.PROGRESS_SECONDS
+        first(answered, best)
+    running = status.updates[-1]["milestone_running"]
+    assert running["answered"] == 7 and len(status.updates) == 4
+    assert running["groups"] == {"even": {"right": 2, "of": 3}, "odd": {"right": 3, "of": 4}}
     counts = tmp_path / "milestones" / "step-7.answered"
     second.close()
     assert counts.is_dir()
@@ -655,5 +681,83 @@ def test_a_choice_milestone_writes_its_progress_in_the_status_file(tokenizer, tm
     job.train(status_file=tmp_path / "status.json")
     assert [(r["step"], r["answered"], r["rows"]) for r in seen] == [
         (2, 0, 4), (2, 1, 4), (2, 2, 4), (2, 3, 4), (2, 4, 4), (4, 0, 4), (4, 1, 4), (4, 2, 4), (4, 3, 4), (4, 4, 4)]
+    # Once every row is answered, the running counts are the milestone's scores
+    milestones = json.loads((tmp_path / "status.json").read_text())["milestones"]
+    for running in (seen[4], seen[9]):
+        assert sum(g["of"] for g in running["groups"].values()) == 4
+        done = next(m for m in milestones if m["step"] == running["step"])
+        assert running["groups"] == done["scores"]
     # Written whole, the milestone's progress is gone
     assert json.loads((tmp_path / "status.json").read_text())["milestone_running"] is None
+
+
+# Loss by training group (recipe.train_group_column)
+
+def grouped_rows(count=8) -> list:
+    """Rows whose field "question" alternates between two texts, one question of each in an update of two."""
+    return [{**row, "question": "in the sentence?" if i % 2 == 0 else "subject, not here"}
+            for i, row in enumerate(rows(count))]
+
+
+def test_each_groups_loss_is_logged_beside_the_loss(tokenizer, tmp_path):
+    data = write(tmp_path / "grouped.jsonl", grouped_rows())
+    job = make_job(tokenizer, tmp_path, data=data, recipe={"train_group_column": "question"})
+    plan = job.plan()
+    line = plan["train_group_column"]
+    assert line.value == "question" and line.by == "user"
+    assert "in the sentence? (4 questions) as loss/in the sentence_" in line.text
+    assert "subject, not here (4 questions) as loss/subject_ not here" in line.text
+    trainer = job.trainer()
+    job.train()
+    losses = logged(trainer, "loss")
+    first, second = logged(trainer, "loss/in the sentence_"), logged(trainer, "loss/subject_ not here")
+    assert set(losses) == set(first) == set(second) == {1, 2, 3, 4}
+    # Each update is one question of each group: the update's loss is their mean
+    for step in losses:
+        assert (first[step] + second[step]) / 2 == pytest.approx(losses[step], abs=1e-3)
+
+
+def test_a_group_without_a_question_in_the_window_logs_nothing(tokenizer, tmp_path):
+    # The first four questions (steps 1 and 2) are of one group, the last four of the other
+    found = [{**row, "question": "early" if i < 4 else "late"} for i, row in enumerate(rows(8))]
+    job = make_job(tokenizer, tmp_path, data=write(tmp_path / "split.jsonl", found),
+                   recipe={"train_group_column": "question"})
+    trainer = job.trainer()
+    job.train()
+    assert set(logged(trainer, "loss/early")) == {1, 2} and set(logged(trainer, "loss/late")) == {3, 4}
+
+
+def test_a_training_row_without_its_group_is_refused(tokenizer, tmp_path):
+    found = grouped_rows()
+    del found[3]["question"]
+    job = make_job(tokenizer, tmp_path, data=write(tmp_path / "missing.jsonl", found),
+                   recipe={"train_group_column": "question"})
+    with pytest.raises(ValueError, match="data row 3: recipe.train_group_column is 'question', and the row has no "
+                                         "text in 'question'"):
+        job.plan()
+    absent = make_job(tokenizer, tmp_path, output="absent", recipe={"train_group_column": "kind"})
+    with pytest.raises(ValueError, match="data row 0: recipe.train_group_column is 'kind'"):
+        absent.plan()
+
+
+def test_groups_logged_under_one_name_are_refused(tokenizer, tmp_path):
+    found = [{**row, "question": "here?" if i % 2 == 0 else "here!"} for i, row in enumerate(rows(4))]
+    job = make_job(tokenizer, tmp_path, data=write(tmp_path / "same.jsonl", found),
+                   recipe={"train_group_column": "question"})
+    with pytest.raises(ValueError, match="'here!' and 'here\\?' are both logged as 'loss/here_'"):
+        job.plan()
+
+
+def test_train_group_column_is_a_choice_setting_naming_a_field():
+    with pytest.raises(ValueError, match="train_group_column must name a field"):
+        m2.Recipe(train_group_column="")
+    with pytest.raises(ValueError, match="train_group_column is a choice setting"):
+        TrainingJob(model="x", data="d.jsonl", recipe=m2.Recipe(train_group_column="question"))
+
+
+def test_the_group_column_is_part_of_the_preprocessed_folders_key(tokenizer, tmp_path):
+    data = write(tmp_path / "grouped.jsonl", grouped_rows())
+    plain = make_job(tokenizer, tmp_path, data=data)
+    grouped = make_job(tokenizer, tmp_path, data=data, recipe={"train_group_column": "question"})
+    assert "train_group_column" not in _choice.inputs(plain, tokenizer)
+    assert _choice.inputs(grouped, tokenizer)["train_group_column"] == "question"

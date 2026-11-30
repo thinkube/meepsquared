@@ -68,7 +68,9 @@ def write_json(path: Path, data: dict) -> None:
 
 class Status:
     """The status file of a training: its state, its step, its last loss, its speed and its last checkpoint.
-    milestone_running, while a milestone answers its rows: {"step", "answered", "rows", "started_at"}; null else."""
+    milestone_running, while a milestone answers its rows: {"step", "answered", "rows", "groups", "started_at"},
+    groups {group: {"right", "of"}}: of the rows answered so far, how many by group and how many of those right (a
+    choice milestone's rows without a group count as "all"); null else."""
 
     def __init__(self, path):
         self.path = Path(path)

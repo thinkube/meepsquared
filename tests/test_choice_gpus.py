@@ -106,3 +106,36 @@ def test_measurements_on_one_gpu_are_not_reused_for_two(tokenizer, tmp_path):
     assert earlier["gpus"].text == "one" and earlier.measurements["steps"]["sync_seconds"] == 0.0
     with pytest.raises(m2.MeasureAgain, match="the number of GPUs changed"):
         make_job(tokenizer, tmp_path, gpus=2, report_to=[], recipe=RECIPE).plan(reuse=earlier)
+
+
+def train_groups_in(rank: int, world: int, port: int, tokenizer, folder: str) -> None:
+    """One process of a launch of `world` training with a loss by group; process 0 writes the logs."""
+    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world), MASTER_ADDR="127.0.0.1",
+                      MASTER_PORT=str(port))
+    folder = Path(folder)
+    job = make_job(tokenizer, folder, output=f"groups-{world}", data=str(folder / "grouped.jsonl"), gpus=world,
+                   report_to=[], recipe={**RECIPE, "train_group_column": "question"}, timed_steps=1)
+    trainer = job.trainer()
+    job.train()
+    if rank == 0:
+        (folder / "group-logs.json").write_text(json.dumps(trainer.state.log_history))
+    torch.distributed.destroy_process_group()
+
+
+def test_each_groups_loss_on_two_processes_is_the_one_process_loss(tokenizer, tmp_path):
+    # Questions 0 and 2 of each update are one group, 1 and 3 the other: shared out between two processes, each
+    # process reads one group only, and the group losses are summed over both
+    found = [{**row, "question": "even" if i % 2 == 0 else "odd"} for i, row in enumerate(rows())]
+    write(tmp_path / "grouped.jsonl", found)
+    alone = make_job(tokenizer, tmp_path, output="groups-1", data=str(tmp_path / "grouped.jsonl"), report_to=[],
+                     recipe={**RECIPE, "train_group_column": "question"})
+    trainer = alone.trainer()
+    alone.train()
+    one = {k: [e[k] for e in trainer.state.log_history if k in e] for k in ("loss/even", "loss/odd")}
+    assert all(len(v) == 2 for v in one.values())
+
+    mp.spawn(train_groups_in, args=(2, free_port(), tokenizer, str(tmp_path)), nprocs=2, join=True)
+    logs = json.loads((tmp_path / "group-logs.json").read_text())
+    two = {k: [e[k] for e in logs if k in e] for k in ("loss/even", "loss/odd")}
+    for key in one:
+        assert two[key] == pytest.approx(one[key], rel=1e-4)

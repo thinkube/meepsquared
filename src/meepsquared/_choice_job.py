@@ -48,6 +48,7 @@ import functools
 import json
 import math
 import os
+import re
 import shutil
 import statistics
 import tempfile
@@ -95,6 +96,29 @@ TIMED_SUMS = 5
 # The lines of the plan that need the model loaded, which a plan reusing measurements takes from the plan that
 # measured them: what they depend on is in the measurements' key
 MODEL_DECISIONS = ("loading", "allocator_cap", "weights")
+# The metric of a training group's loss (recipe.train_group_column), named as MLflow stores it: Transformers'
+# MLflow callback writes every character outside these as "_"
+GROUP_LOSS = "loss/{}"
+_METRIC_CHARACTERS = re.compile(r"[^0-9A-Za-z_\-\.\ :/]")
+
+
+def group_metric(group: str) -> str:
+    """The metric of a training group's loss, as MLflow stores it."""
+    return _METRIC_CHARACTERS.sub("_", GROUP_LOSS.format(group))
+
+
+def check_group_metrics(groups) -> dict:
+    """{group: metric} of the training groups; refused when two groups' metrics are one name."""
+    metrics, by_name = {}, {}
+    for group in sorted(set(groups)):
+        name = group_metric(group)
+        if name in by_name:
+            raise ValueError(f"the training groups {by_name[name]!r} and {group!r} are both logged as {name!r}: MLflow "
+                             "takes letters, digits and _ - . : / and spaces in a metric's name, the others written as "
+                             "_; give groups that differ in those")
+        by_name[name] = group
+        metrics[group] = name
+    return metrics
 
 
 def ramp(step: int, warmup: int, total: int) -> float:
@@ -135,12 +159,17 @@ def one(batch: list) -> dict:
 class ChoiceTrainer(Trainer):
     """Transformers' Trainer for a chooser (see the module's docstring). settings: rows, eval_rows, head_only,
     effective_batch, learning_rate, head_learning_rate, weight_decay, warmup_steps, config, start (a start_from
-    state or None), start_step, gpus."""
+    state or None), start_step, gpus, group_metrics ({group: metric} of the rows' "train_group", or None).
+
+    With group_metrics, each log of the training's loss also logs each group's metric: the mean loss of that group's
+    questions since the last log, summed over the processes; a group without a question since then logs nothing."""
 
     def __init__(self, *args, settings: dict, **kwargs):
         super().__init__(*args, **kwargs)
         self.settings = settings
         self._start_folder = None
+        # {group: [sum of the questions' losses, questions]} since the last log
+        self._group_losses = {}
         # compute_loss divides each question's loss by effective_batch itself
         self.loss_is_scaled_for_ga = True
         if settings["gpus"] > 1:
@@ -176,9 +205,37 @@ class ChoiceTrainer(Trainer):
         trains = int(inputs["position"]) >= s["head_only"]
         for p in chooser.adapter():
             p.requires_grad_(trains)
-        loss = chooser.question_loss(row["shared"], row["own"], row["target"], trains,
-                                     row.get("none")) / s["effective_batch"]
+        loss = chooser.question_loss(row["shared"], row["own"], row["target"], trains, row.get("none"))
+        if s["group_metrics"] is not None:
+            totals = self._group_losses.setdefault(row["train_group"], [0.0, 0])
+            totals[0] = totals[0] + loss.detach().float()
+            totals[1] += 1
+        loss = loss / s["effective_batch"]
         return (loss, None) if return_outputs else loss
+
+    def _gathered_group_losses(self) -> dict:
+        """{group: [loss sum, questions]} since the last log, summed over the processes; then cleared."""
+        own = {g: [float(total), count] for g, (total, count) in self._group_losses.items()}
+        self._group_losses = {}
+        if self.settings["gpus"] == 1:
+            return own
+        parts = [None] * self.settings["gpus"]
+        torch.distributed.all_gather_object(parts, own)
+        summed = {}
+        for part in parts:
+            for group, (total, count) in part.items():
+                into = summed.setdefault(group, [0.0, 0])
+                into[0] += total
+                into[1] += count
+        return summed
+
+    def log(self, logs: dict, *args, **kwargs) -> None:
+        # Every process logs the training's loss at each logging step, so every one takes part in the gathering
+        if self.settings["group_metrics"] is not None and "loss" in logs:
+            metrics = self.settings["group_metrics"]
+            logs = {**logs, **{metrics[group]: total / count
+                               for group, (total, count) in sorted(self._gathered_group_losses().items())}}
+        super().log(logs, *args, **kwargs)
 
     def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None):
         row = self.settings["eval_rows"][int(inputs["row"])]
@@ -258,39 +315,55 @@ PROGRESS_SECONDS = 10.0
 
 
 class MilestoneProgress:
-    """How many rows of a milestone the processes have answered, written in the status file while they answer them
-    (milestone_running), at most every PROGRESS_SECONDS. With several GPUs each process answers a share of the rows
-    and writes its own count into <output>/milestones/step-<N>.answered/<rank>; the first process, the one with the
-    status file, writes their sum."""
+    """How many rows of a milestone the processes have answered, and how many of those answers are right by group
+    (the rows' "group", as _choice.score counts them), written in the status file while they answer them
+    (milestone_running), at most every PROGRESS_SECONDS. rows: all the milestone's rows; with several GPUs each
+    process answers every gpus-th row from its rank (share_answers) and writes its own counts into
+    <output>/milestones/step-<N>.answered/<rank>; the first process, the one with the status file, writes their
+    sum."""
 
-    def __init__(self, output, step: int, rows: int, rank: int, gpus: int, status, started_at: str,
+    def __init__(self, output, step: int, rows: list, rank: int, gpus: int, status, started_at: str,
                  clock=time.monotonic):
-        self.step, self.rows, self.rank, self.gpus, self.status = step, rows, rank, gpus, status
+        self.step, self.rows, self.rank, self.gpus, self.status = step, len(rows), rank, gpus, status
+        self.own = rows[rank::gpus] if gpus > 1 else rows
         self.started_at, self.every, self.clock = started_at, PROGRESS_SECONDS, clock
         self.counts = _milestones.folder(output, step).with_name(f"step-{step}.answered")
-        self.answered, self.written = 0, None
+        self.answered, self.groups, self.written = 0, {}, None
         if gpus > 1:
             self.counts.mkdir(parents=True, exist_ok=True)
         self._write()
 
-    def __call__(self, answered: int) -> None:
+    def __call__(self, answered: int, best: int) -> None:
+        """answered: this process's rows answered so far; best: the top candidate of the last of them."""
+        row = self.own[answered - 1]
+        counts = self.groups.setdefault(row.get("group") or _choice.GROUP, {"right": 0, "of": 0})
+        counts["right"] += int(bool(row["right"][best]))
+        counts["of"] += 1
         self.answered = answered
         if self.clock() - self.written >= self.every:
             self._write()
 
-    def _count(self, rank: int) -> int:
+    def _counts(self, rank: int) -> dict:
         path = self.counts / str(rank)
-        # A process that has not written its count yet has answered no row
-        return json.loads(path.read_text())["answered"] if path.exists() else 0
+        # A process that has not written its counts yet has answered no row
+        return json.loads(path.read_text()) if path.exists() else {"answered": 0, "groups": {}}
 
     def _write(self) -> None:
         self.written = self.clock()
+        own = {"answered": self.answered, "groups": self.groups}
         if self.gpus > 1:
-            _sessions.write_json(self.counts / str(self.rank), {"answered": self.answered})
+            _sessions.write_json(self.counts / str(self.rank), own)
         if self.status is None:
             return
-        answered = self.answered if self.gpus == 1 else sum(self._count(r) for r in range(self.gpus))
-        self.status.update(milestone_running={"step": self.step, "answered": answered, "rows": self.rows,
+        every = [own] if self.gpus == 1 else [self._counts(r) for r in range(self.gpus)]
+        groups = {}
+        for counts in every:
+            for group, figures in counts["groups"].items():
+                total = groups.setdefault(group, {"right": 0, "of": 0})
+                total["right"] += figures["right"]
+                total["of"] += figures["of"]
+        self.status.update(milestone_running={"step": self.step, "answered": sum(c["answered"] for c in every),
+                                              "rows": self.rows, "groups": dict(sorted(groups.items())),
                                               "started_at": self.started_at})
 
     def close(self) -> None:
@@ -344,7 +417,7 @@ class ChoiceMilestones(_milestones.Milestones):
                 record["weights"] = method
             gpus = self.trainer.settings["gpus"]
             rank = torch.distributed.get_rank() if gpus > 1 else 0
-            progress = MilestoneProgress(self.output, step, len(self.found), rank, gpus,
+            progress = MilestoneProgress(self.output, step, self.found, rank, gpus,
                                          self.status if first else None, started_at)
             try:
                 found = share_answers(answerer, self.found, gpus, progress)
@@ -561,7 +634,7 @@ def _most(values: list) -> list:
 def share_answers(chooser, rows: list, gpus: int, progress=None) -> list:
     """_choice.answer of the rows, each process of the launch answering every gpus-th row from its rank, and every
     process given all the answers in the rows' order. progress is called with the count of this process's rows
-    answered."""
+    answered and the top candidate of the last one (see _choice.answer)."""
     if gpus == 1:
         return _choice.answer(chooser, rows, progress)
     import torch.distributed as dist
@@ -673,6 +746,13 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     if folder is None:
         folder = _choice.preprocess(job, Path(output) / PREPROCESSED, say=_say).folder
     rows, eval_rows, report = _choice.open_folder(folder, _choice.inputs(job, tokenizer))
+    group_metrics = None
+    if recipe.train_group_column is not None:
+        missing = next((i for i, r in enumerate(rows) if not r.get("train_group")), None)
+        if missing is not None:
+            raise ValueError(f"data row {missing}: recipe.train_group_column is {recipe.train_group_column!r}, and the "
+                             f"preprocessed row has no group; preprocess the data again with it")
+        group_metrics = check_group_metrics(r["train_group"] for r in rows)
     none_output = recipe.none_output if recipe.none_output is not None else NONE_OUTPUT
     if none_output:
         for where, found in (("data", rows), ("eval_data", eval_rows or [])):
@@ -817,6 +897,15 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
                              f"min(1, (s + 1) / warm-up) x (1 - s / {total}) at step s; {REFERENCE}"))
     decisions.append(_decide("warmup_steps", "warm-up", recipe.warmup_steps, WARMUP_STEPS, lambda n: f"{n} steps",
                              REFERENCE))
+    if group_metrics is not None:
+        counts = {}
+        for r in rows:
+            counts[r["train_group"]] = counts.get(r["train_group"], 0) + 1
+        decisions.append(Decision(
+            "train_group_column", "loss by group", recipe.train_group_column,
+            f"the loss of each value of {recipe.train_group_column!r} logged at each logging step beside the loss: "
+            + "; ".join(f"{group} ({counts[group]:,} questions) as {metric}" for group, metric in group_metrics.items()),
+            "as given", "user", None, "none"))
     decisions.append(_decide("head_only", "head only", recipe.head_only, HEAD_ONLY,
                              lambda n: f"the first {n:,} questions of the data train the head alone, the adapter "
                                        "frozen", REFERENCE))
@@ -845,7 +934,8 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     training_args = ChoiceArguments(**args)
     settings = {"rows": rows, "eval_rows": eval_rows, "head_only": head_only, "effective_batch": effective,
                 "learning_rate": rate, "head_learning_rate": head_rate, "weight_decay": weight_decay,
-                "warmup_steps": warmup, "config": config, "start": start, "start_step": start_step, "gpus": gpus}
+                "warmup_steps": warmup, "config": config, "start": start, "start_step": start_step, "gpus": gpus,
+                "group_metrics": group_metrics}
     trainer = None
     if chooser is not None:
         # One process trains on its one GPU: the Trainer's DataParallel would split a question

@@ -45,7 +45,7 @@ SCHEDULES = ("constant", "cosine", "linear", "ramped_linear")
 CHOICE_METHODS = ("lora", "qlora", "fp8", "nvfp4")
 # The Recipe fields of a choice job alone
 CHOICE_RECIPE = ("choice_head", "head_learning_rate", "candidates_per_pass", "head_only", "set_layers",
-                 "none_output")
+                 "none_output", "train_group_column")
 # The Recipe fields a choice job refuses
 NOT_CHOICE_RECIPE = ("tokens_per_update", "optimizer", "max_length", "experts")
 # The Recipe fields of a tagging job alone
@@ -286,8 +286,11 @@ class Recipe:
     over the candidates, each over the previous one's output (1); none_output,
     a separate output of the probability that no candidate applies, before
     the choice among the others: each row then names its none candidate by
-    its index, 'none' (False). schedule also takes "ramped_linear", a choice
-    job's only schedule (a linear warm-up times a linear decay to 0).
+    its index, 'none' (False); train_group_column, a field of the training
+    rows that groups them: every row must have it, a text, and each logging
+    step logs loss/<group>, the mean loss of that group's questions since the
+    last log, beside the loss (none). schedule also takes "ramped_linear", a
+    choice job's only schedule (a linear warm-up times a linear decay to 0).
     """
 
     rank: Optional[int] = None
@@ -326,6 +329,7 @@ class Recipe:
     head_only: Optional[int] = None
     set_layers: Optional[int] = None
     none_output: Optional[bool] = None
+    train_group_column: Optional[str] = None
 
     def __post_init__(self):
         from meepsquared import _choice, _tagging, _tagging_job
@@ -337,6 +341,10 @@ class Recipe:
         _check_positive("set_layers", self.set_layers)
         if self.none_output is not None and not isinstance(self.none_output, bool):
             raise ValueError(f"none_output must be True or False, not {self.none_output!r}")
+        if self.train_group_column is not None and (not isinstance(self.train_group_column, str)
+                                                    or not self.train_group_column):
+            raise ValueError(f"train_group_column must name a field of the training rows, not "
+                             f"{self.train_group_column!r}")
         if self.set_layers is not None and self.choice_head == "scalar":
             raise ValueError("set_layers are the set head's; the scalar head has none")
         if self.head_only is not None and (isinstance(self.head_only, bool) or not isinstance(self.head_only, int)
@@ -2339,6 +2347,7 @@ ORDER = ["gpus", "loading", "allocator_cap", "weights", "attention", "padding_fr
          "data_checks",
          "source_weights", "max_length", "answers_only", "labels", "words", "bottleneck", "head_dropout", "keep",
          "decode", "choice_head", "set_layers", "none_output", "candidates_per_pass", "head_learning_rate", "head_only", "start_from",
+         "train_group_column",
          "generations",
          "max_completion_length", "temperature", "top_p", "top_k", "chat_template_kwargs", "data", "report_to",
          "output"]

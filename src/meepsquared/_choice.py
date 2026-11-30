@@ -14,7 +14,9 @@ A row is one question:
   training moves the scores towards;
 - "right": K booleans, which candidates are right (a milestone counts how
   often the top candidate is one of them);
-- "group": optional, a text that groups the rows of a milestone's score.
+- "group": optional, a text that groups the rows of a milestone's score;
+- the field recipe.train_group_column names, when it names one: a text that
+  groups the training rows' loss (encoded as "train_group").
 
 A row is encoded once (encode): the chat template is rendered with the last
 user message's content followed by "\\x00" and the generation prompt; the
@@ -161,9 +163,9 @@ def check_row(row, i: int, where: str, target: bool, right: bool, none: bool = F
         raise ValueError(f"{at}: 'none' must be the index of one of the {k} candidates, not {index!r}")
 
 
-def encode(tokenizer, row: dict) -> dict:
+def encode(tokenizer, row: dict, group_column: Optional[str] = None) -> dict:
     """The row's tokens: the shared ones and each candidate's own (see the module's docstring), and its target, right
-    candidates and group as given."""
+    candidates and group as given; with group_column, that field's text as "train_group"."""
     prompt = row["prompt"]
     messages = ([{"role": "user", "content": prompt}] if isinstance(prompt, str)
                 else [dict(m) for m in prompt])
@@ -177,12 +179,25 @@ def encode(tokenizer, row: dict) -> dict:
     own = [tokenizer(c + after, add_special_tokens=False)["input_ids"] for c in row["candidates"]]
     if not shared or not all(own):
         raise ValueError("a question's shared text or a candidate makes no tokens")
-    return {"shared": shared, "own": own, "target": row.get("target"), "right": row.get("right"),
-            "group": row.get("group"), "none": row.get("none")}
+    encoded = {"shared": shared, "own": own, "target": row.get("target"), "right": row.get("right"),
+               "group": row.get("group"), "none": row.get("none")}
+    if group_column is not None:
+        encoded["train_group"] = row[group_column]
+    return encoded
 
 
-def read_encoded(data, tokenizer, where: str, target: bool, right: bool, none: bool = False) -> tuple:
-    """(encoded rows, source) of `data` (see read_rows), each row checked; `data` may also be a list of rows."""
+def check_group(row, i: int, where: str, group_column: str) -> None:
+    """Refuse a row without a text in the field recipe.train_group_column names."""
+    value = row.get(group_column)
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{where} row {i}: recipe.train_group_column is {group_column!r}, and the row has no text "
+                         f"in {group_column!r} (it has {value!r})")
+
+
+def read_encoded(data, tokenizer, where: str, target: bool, right: bool, none: bool = False,
+                 group_column: Optional[str] = None) -> tuple:
+    """(encoded rows, source) of `data` (see read_rows), each row checked; `data` may also be a list of rows. With
+    group_column every row must have a text in that field (see check_group)."""
     if isinstance(data, list) and data and all(isinstance(r, dict) for r in data):
         rows, source = data, "the rows given"
     else:
@@ -190,8 +205,10 @@ def read_encoded(data, tokenizer, where: str, target: bool, right: bool, none: b
     encoded = []
     for i, row in enumerate(rows):
         check_row(row, i, where, target, right, none)
+        if group_column is not None:
+            check_group(row, i, where, group_column)
         try:
-            encoded.append(encode(tokenizer, row))
+            encoded.append(encode(tokenizer, row, group_column))
         except ValueError as error:
             raise ValueError(f"{where} row {i}: {error}") from error
     return encoded, source
@@ -443,8 +460,8 @@ class Chooser(nn.Module):
 
 def answer(chooser: Chooser, rows: list, progress: Optional[Callable[[int], None]] = None) -> list:
     """(the top candidate, its probability, every candidate's probability) of each encoded row, the model in
-    evaluation mode and without gradients; its mode is put back after. progress is called with the number of rows
-    answered after each one."""
+    evaluation mode and without gradients; its mode is put back after. progress is called after each row with the
+    number of rows answered and that row's top candidate."""
     training = chooser.training
     chooser.eval()
     found = []
@@ -455,7 +472,7 @@ def answer(chooser: Chooser, rows: list, progress: Optional[Callable[[int], None
                 best, probability = choose(chooser.head, z, states, row.get("none"))
                 found.append((best, probability, probabilities(chooser.head, z, states, row.get("none"))))
                 if progress is not None:
-                    progress(len(found))
+                    progress(len(found), best)
     finally:
         chooser.train(training)
     return found
@@ -725,9 +742,13 @@ def inputs(job, tokenizer) -> dict:
         for item in (data if isinstance(data, (list, tuple)) else [data] if data is not None else []):
             if not isinstance(item, (str, os.PathLike)) or not Path(item).is_file():
                 raise FileNotFoundError(f"{where}: no file {item}")
-    return {"key_version": _preprocess.KEY_VERSION, "task": "choice", "format": FORMAT, "data": _identity(job.data),
-            "eval_data": _identity(job.eval_data) if job.eval_data is not None else None,
-            "tokenizer": _preprocess.tokenizer_identity(tokenizer), "versions": _preprocess.versions()}
+    found = {"key_version": _preprocess.KEY_VERSION, "task": "choice", "format": FORMAT, "data": _identity(job.data),
+             "eval_data": _identity(job.eval_data) if job.eval_data is not None else None,
+             "tokenizer": _preprocess.tokenizer_identity(tokenizer), "versions": _preprocess.versions()}
+    # Named only when given, so that the folders of jobs without it keep their keys
+    if job.recipe.train_group_column is not None:
+        found["train_group_column"] = job.recipe.train_group_column
+    return found
 
 
 def _facts(rows: list) -> dict:
@@ -763,7 +784,8 @@ def preprocess(job, cache_dir, say=print):
         report = _preprocess.report_of(target)
         say(f"preprocessed data found in {target}: {report['decision']['text']}")
         return _preprocess.Outcome(str(target), key, True, report)
-    rows, source = read_encoded(job.data, tokenizer, "data", target=True, right=False)
+    rows, source = read_encoded(job.data, tokenizer, "data", target=True, right=False,
+                                group_column=job.recipe.train_group_column)
     eval_rows = eval_source = None
     if job.eval_data is not None:
         eval_rows, eval_source = read_encoded(job.eval_data, tokenizer, "eval_data", target=True, right=False)
