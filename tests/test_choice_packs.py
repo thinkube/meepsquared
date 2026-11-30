@@ -107,8 +107,12 @@ def test_a_training_reads_its_shares_in_packs_and_makes_the_same_updates(tokeniz
     assert b_losses == pytest.approx(a_losses, abs=1e-5)
     # Adam divides each gradient by its own size: a rounding of a gradient near zero moves its weight by a share of a
     # step, up to the learning rate, 1e-2; a question left out would move the weights by that much
+    # The biases of the scalar score and of the set head's output add the same to every candidate's score, so the
+    # softmax's loss does not depend on them: their gradient is 0 but for rounding, which Adam makes a step of
+    moved_by_rounding = {"head.scalar.bias", "head.set_output.bias"}
     for name in a:
-        assert torch.allclose(a[name], b[name], atol=1e-3), name
+        if name not in moved_by_rounding:
+            assert torch.allclose(a[name], b[name], atol=1e-3), name
     assert packed.plan()["pass_tokens"].value == 10_000 and packed.plan()["pass_tokens"].by == "user"
 
 
