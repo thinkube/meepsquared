@@ -41,6 +41,8 @@ import json
 import os
 import queue
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -149,6 +151,20 @@ def _text_config(config: dict) -> dict:
     return config.get("text_config") or config
 
 
+def _free_share(device: torch.device) -> float:
+    """The share of the GPU's memory free now, read in a child process: CUDA set up in this process before vLLM
+    starts its engine core makes vLLM start it by spawn. With the cache given in bytes vLLM sizes nothing from
+    gpu_memory_utilization, but refuses to start when less than that share is free; on a GPU other processes share
+    (a DGX Spark's unified memory) the free share is given."""
+    index = device.index if device.index is not None else 0
+    done = subprocess.run([sys.executable, "-c", "import sys, torch; f, t = torch.cuda.mem_get_info(int(sys.argv[1]));"
+                           " print(f, t)", str(index)], capture_output=True, text=True)
+    if done.returncode != 0:
+        raise PartError(f"the free memory of cuda:{index} could not be read: {done.stderr.strip()[-500:]}")
+    free, total = (int(n) for n in done.stdout.split())
+    return round(0.98 * free / total, 4)
+
+
 class VllmBase:
     """A causal language model base held by vLLM, and its tokenizer."""
 
@@ -184,6 +200,7 @@ class VllmBase:
             model=str(self.path), dtype="bfloat16", enable_lora=True, max_lora_rank=MAX_LORA_RANK,
             max_loras=MAX_LORAS, enable_prefix_caching=True, kv_cache_memory_bytes=int(kv_cache_bytes),
             max_model_len=MAX_MODEL_LEN, language_model_only=True, seed=0,
+            gpu_memory_utilization=_free_share(self.device),
             speculative_config={"method": "extract_hidden_states", "num_speculative_tokens": 1,
                                 "draft_model_config": {"hf_config": {
                                     "eagle_aux_hidden_state_layer_ids": [self.layers]}}},
