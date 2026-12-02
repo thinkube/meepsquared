@@ -204,6 +204,8 @@ class Schedule:
                  coefficients: dict):
         self.rows, self.effective, self.questions, self.gpus = rows, effective, questions, gpus
         self.per_pass, self.pass_tokens, self.coefficients = per_pass, pass_tokens, coefficients
+        # PyTorch's message when a share of these passes did not fit this process's GPU memory (time_updates)
+        self.short = None
         self.single = [cost_of(_choice.pack_reading([r], per_pass, pass_tokens), coefficients) for r in rows]
 
     @property
@@ -891,8 +893,9 @@ def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
             if share:
                 try:
                     trainer.read_share(share, record=False, trains=True)
-                except torch.OutOfMemoryError:
+                except torch.OutOfMemoryError as error:
                     short = True
+                    schedule.short = str(error).splitlines()[0]
             if _most([1.0 if short else 0.0])[0]:
                 return None
             read = clock()
@@ -1325,7 +1328,8 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
             if overrides.pass_tokens is not None or pass_tokens // 2 < PASS_TOKENS_LEAST:
                 raise RuntimeError(f"passes of {pass_tokens:,} tokens did not fit the GPU's memory"
                                    + (": lower overrides.pass_tokens" if overrides.pass_tokens is not None else
-                                      f", nor any of {', '.join(f'{t:,}' for t in tried)}"))
+                                      f", nor any of {', '.join(f'{t:,}' for t in tried)}")
+                                   + (f". PyTorch: {probe.short}" if probe.short else ""))
             pass_tokens //= 2
             if cuda:
                 torch.cuda.empty_cache()
