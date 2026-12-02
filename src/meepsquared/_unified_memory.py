@@ -18,6 +18,8 @@ capped at the memory the system has available less HEADROOM: what the page
 cache needs for the files a training reads and writes, and the growth of the
 machine's own daemons, which do not grow with the machine. An overflow is then
 PyTorch's OutOfMemoryError in this process, which a plan or a caller can act on.
+In a container the memory available is no more than the room its cgroup's limit
+leaves: past that limit the container is killed, though the machine has memory left.
 """
 
 import contextlib
@@ -32,13 +34,40 @@ def shares_system_memory(device: int = 0) -> bool:
     return bool(torch.cuda.get_device_properties(device).is_integrated)
 
 
+CGROUP = "/sys/fs/cgroup"
+
+
+def cgroup_room():
+    """The bytes this process's memory cgroup (v2) lets it take still: its limit, memory.max, less its working set,
+    memory.current less the page cache the kernel can drop (memory.stat's inactive_file). None when the cgroup has no
+    limit, or the process is in no cgroup v2. Past the limit the kernel's out-of-memory killer ends the container,
+    though the machine has memory left."""
+    try:
+        with open(f"{CGROUP}/memory.max") as f:
+            limit = f.read().strip()
+        with open(f"{CGROUP}/memory.current") as f:
+            current = int(f.read())
+        with open(f"{CGROUP}/memory.stat") as f:
+            stat = dict(line.split() for line in f)
+    except FileNotFoundError:
+        return None
+    if limit == "max":
+        return None
+    return int(limit) - (current - int(stat["inactive_file"]))
+
+
 def available_memory() -> int:
-    """The system's MemAvailable, in bytes: what the kernel can give without swapping, the page cache included."""
+    """What this process can take without the kernel ending it, in bytes: the system's MemAvailable (what the kernel
+    can give without swapping, the page cache included), and no more than its cgroup's room (cgroup_room)."""
     with open("/proc/meminfo") as f:
         for line in f:
             if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("/proc/meminfo has no MemAvailable line")
+                system = int(line.split()[1]) * 1024
+                break
+        else:
+            raise RuntimeError("/proc/meminfo has no MemAvailable line")
+    room = cgroup_room()
+    return system if room is None else min(system, room)
 
 
 def allocator_cap(available: int, total: int) -> int:
