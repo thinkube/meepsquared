@@ -862,7 +862,7 @@ def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
     Returns "points", every process's (reading, seconds) of each timed share; "step", the median seconds of summing,
     clipping and the optimizer's step, the slowest process's; "peak_gpu_bytes" and "peak_host_bytes", the most any
     process held; "coefficients", fit_shares of the points."""
-    from meepsquared import _sessions
+    from meepsquared import _sessions, _unified_memory
 
     chooser = trainer.model
     device = chooser.device
@@ -882,10 +882,16 @@ def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
         return time.perf_counter()
 
     points, steps = [], []
+    # On a GPU that shares the system's memory, whether the process's resident memory counts the GPU's allocations
+    # (as _sessions.time_steps measures it): when it does not, a job's memory request adds the GPU's peak
+    shared = cuda and _unified_memory.shares_system_memory(device.index or 0)
+    host_holds_gpu = None
     chooser.train()
     try:
         if cuda:
             torch.cuda.reset_peak_memory_stats(device)
+        if shared:
+            reserved_before, resident_before = torch.cuda.memory_reserved(device), _sessions.resident_bytes()
         for i, update in enumerate([updates[0]] + updates):
             share = schedule.shares(update)[rank]
             began = clock()
@@ -912,6 +918,10 @@ def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
                 steps.append(stepped - read)
         peak_gpu = torch.cuda.max_memory_reserved(device) if cuda else None
         peak_host = _sessions.peak_resident_bytes()
+        if shared:
+            # The GPU's allocations count in the process's resident memory when it grew by at least half of them
+            grown = torch.cuda.memory_reserved(device) - reserved_before
+            host_holds_gpu = grown > 0 and _sessions.resident_bytes() - resident_before >= grown / 2
     finally:
         with torch.no_grad():
             for parameter, saved in zip(trained, kept):
@@ -931,7 +941,7 @@ def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
         points = [point for part in parts for point in part]
     step, peak_gpu, peak_host = _most([statistics.median(steps), peak_gpu, peak_host])
     return {"points": points, "step": step, "peak_gpu_bytes": peak_gpu, "peak_host_bytes": peak_host,
-            "coefficients": fit_shares(points)}
+            "host_holds_gpu": host_holds_gpu, "coefficients": fit_shares(points)}
 
 
 def reuse(job, earlier, reused_from: str = ""):
@@ -1346,7 +1356,8 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
                "tokens" + (", each GPU timing its own share" if gpus > 1 else ""))
         shares_why = f"fitted to the timed shares ({how})"
         time_why = f"{how}; {_priced_text(coefficients, found['step'], gpus)}"
-        timing = _sessions.Timing(seconds_per_step, None, found["peak_gpu_bytes"], found["peak_host_bytes"], None)
+        timing = _sessions.Timing(seconds_per_step, None, found["peak_gpu_bytes"], found["peak_host_bytes"],
+                                  found["host_holds_gpu"])
         steps = {"largest_tokens": max(sizes), "coefficients": coefficients, "step_seconds": found["step"],
                  "how": how, "pass_tokens": pass_tokens, "passes_why": passes_why}
         if milestone_rows is not None and milestone_at:

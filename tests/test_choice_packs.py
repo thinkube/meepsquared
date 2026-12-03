@@ -53,6 +53,29 @@ def test_a_pack_gives_the_losses_and_gradients_of_one_question_at_a_time(tokeniz
         assert torch.allclose(packed_gradients[name], gradient, atol=1e-5), name
 
 
+@pytest.mark.parametrize("make", [None, make_sliding_model], ids=["llama", "sliding-window"])
+def test_checkpointing_the_layers_changes_no_loss_and_no_gradient(tokenizer, make, monkeypatch):
+    """A training reads each layer again in the backward pass; the layers write their keys and values into the
+    cache once, so the losses and gradients are those of keeping every activation."""
+    import contextlib
+
+    found = encoded(tokenizer)
+    checkpointed = losses_and_gradients(chooser_of(tokenizer, pass_tokens=30, make=make), found, True)
+    monkeypatch.setattr(_choice.Chooser, "_layer_checkpoints", lambda self: contextlib.nullcontext())
+    kept = losses_and_gradients(chooser_of(tokenizer, pass_tokens=30, make=make), found, True)
+    assert checkpointed[0] == pytest.approx(kept[0], abs=1e-6)
+    assert set(checkpointed[1]) == set(kept[1]) and kept[1]
+    for name, gradient in kept[1].items():
+        assert torch.allclose(checkpointed[1][name], gradient, atol=1e-6), name
+
+
+def test_the_layers_are_put_back_after_a_training_pass(tokenizer):
+    chooser = chooser_of(tokenizer, pass_tokens=30)
+    layers = chooser.decoder.layers
+    chooser.pack_losses(encoded(tokenizer), grad=True)
+    assert all("forward" not in layer.__dict__ for layer in layers)
+
+
 # Candidates longer than the sliding window of 4, after shared texts longer than it
 LONG = [{**rows(1)[0], "prompt": "the sloth sleeps and the hare runs fast and the sloth sleeps ",
          "candidates": ["the sloth sleeps and the hare runs", "fast", "the hare runs fast and"]}] + rows(3)

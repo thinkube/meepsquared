@@ -39,9 +39,10 @@ pack gives the losses one question at a time gives, up to float rounding. A
 pass holds rows x (the longest shared text + its longest row of candidate
 tokens) tokens, at most pass_tokens, and a shared pass rows x the longest
 shared text; a question whose candidates do not fit is read in several
-passes, and a longer one alone. When training, the shared reading and each
-pass run under torch.utils.checkpoint (non-reentrant), so both are read again
-in the backward pass instead of keeping their activations. The language
+passes, and a longer one alone. When training, each decoder layer runs under
+torch.utils.checkpoint (non-reentrant): the backward pass reads a layer again
+instead of keeping its activations, so a pass holds one layer's activations
+at a time, and a long question fits where its whole reading would not. The language
 model runs under bf16 autocast on a GPU; the head runs in float32.
 
 The head ("set", the set head, or "scalar"): a LayerNorm and a
@@ -53,6 +54,8 @@ What is saved (save, load): the adapter in PEFT's format, the head
 (HEAD_FILE) and CONFIG_FILE, the head kind and the model.
 """
 
+import contextlib
+import copy
 import json
 import math
 import os
@@ -511,12 +514,56 @@ class Chooser(nn.Module):
             return {k: convert(m) for k, m in masks.items()} if masks is not None else convert(full)
         return masks if masks is not None else full
 
+    @contextlib.contextmanager
+    def _layer_checkpoints(self):
+        """While in it, each decoder layer runs under torch.utils.checkpoint (non-reentrant): the backward pass reads
+        a layer again instead of keeping its activations, so a pass holds one layer's activations at a time and each
+        layer's input. A layer writes its keys and values into the cache; its entry is put back to what it was before
+        the layer each time the layer runs, so that reading it again writes them once."""
+        from torch.utils.checkpoint import checkpoint
+        from transformers.cache_utils import Cache
+
+        layers = getattr(self.decoder, "layers", None)
+        if not isinstance(layers, nn.ModuleList):
+            raise ValueError(f"{type(self.decoder).__name__} keeps no ModuleList of decoder layers in .layers, which "
+                             "a choice training checkpoints one at a time")
+
+        def wrap(index: int, forward: Callable) -> Callable:
+            def checkpointed(*args, **kwargs):
+                cache = kwargs.get("past_key_values")
+                if cache is None:
+                    cache = next((a for a in args if isinstance(a, Cache)), None)
+                if cache is None:
+                    raise ValueError(f"decoder layer {index} was given no cache (past_key_values), which a choice "
+                                     "reading passes to every layer")
+                # A layer with no entry of its own (one that reads another layer's keys and values) writes none
+                before = copy.copy(cache.layers[index]) if index < len(cache.layers) else None
+
+                def run():
+                    if before is not None:
+                        cache.layers[index] = copy.copy(before)
+                    return forward(*args, **kwargs)
+
+                return checkpoint(run, use_reentrant=False)
+            return checkpointed
+
+        # A forward set on the layer itself (a hook's) is put back after, else the class's
+        own = [layer.__dict__.get("forward") for layer in layers]
+        for index, layer in enumerate(layers):
+            layer.forward = wrap(index, layer.forward)
+        try:
+            yield
+        finally:
+            for layer, forward in zip(layers, own):
+                if forward is None:
+                    del layer.forward
+                else:
+                    layer.forward = forward
+
     def _pass(self, cache, pads: list, lengths: list, longest: int, questions: list, group: list) -> torch.Tensor:
         """The last states of the candidates of `group` ((question, candidates' indices) each), each question's
         candidates read one after another after its row of the shared cache (see the module's docstring), in the
         group's order."""
-        import copy
-
         device = self.device
         rows = [q for q, _ in group]
         c = copy.copy(cache)
@@ -547,8 +594,6 @@ class Chooser(nn.Module):
     def pack_leaves(self, questions: list, grad: bool) -> list:
         """The last state of each candidate's reading, for each of the questions ((shared, own) each) read together
         as one pack (see the module's docstring): one tensor of its candidates' states for each question."""
-        from torch.utils.checkpoint import checkpoint
-
         device = self.device
         lengths = [len(shared) for shared, _ in questions]
         longest = max(lengths)
@@ -556,30 +601,14 @@ class Chooser(nn.Module):
         x = torch.tensor([[self.pad_id] * p + shared for p, (shared, _) in zip(pads, questions)], device=device)
         m = torch.tensor([[0] * p + [1] * n for p, n in zip(pads, lengths)], device=device)
         position = torch.tensor([[0] * p + list(range(n)) for p, n in zip(pads, lengths)], device=device)
-        holder = []
-
-        def prefix(*_):
-            out = self.decoder(input_ids=x, attention_mask=m, position_ids=position, use_cache=True)
-            holder[:] = [out.past_key_values]
-            return tuple(t for layer in out.past_key_values.layers for t in (layer.keys, layer.values)
-                         if t is not None)
-
-        if grad:  # the shared texts are read again in the backward pass, not kept
-            dummy = torch.zeros(1, requires_grad=True, device=device)
-            checkpoint(prefix, dummy, use_reentrant=False)
-        else:
-            prefix()
-        cache = holder[0]
         budget = self.pass_tokens if self.pass_tokens is not None else math.inf
         groups = candidate_passes([owns for _, owns in questions], longest, self.per_pass, budget)
         found = {}
-        for group in groups:
-            if grad:
-                tensors = [t for layer in cache.layers for t in (layer.keys, layer.values) if t is not None]
-                states = checkpoint(lambda *_, g=group: self._pass(cache, pads, lengths, longest, questions, g),
-                                    *tensors, use_reentrant=False)
-            else:
-                states = self._pass(cache, pads, lengths, longest, questions, group)
+        # Training: each layer is read again in the backward pass, not kept
+        with self._layer_checkpoints() if grad else contextlib.nullcontext():
+            cache = self.decoder(input_ids=x, attention_mask=m, position_ids=position, use_cache=True).past_key_values
+            passes = [self._pass(cache, pads, lengths, longest, questions, group) for group in groups]
+        for group, states in zip(groups, passes):
             i = 0
             for q, chunk in group:
                 for k in chunk:
