@@ -93,7 +93,7 @@ SEED = 42
 REFERENCE = "the setting of the reference choice training on Gemma 4 E4B"
 # The format of the measurements a choice plan keeps for a later plan to reuse (measured_key): raised when what the
 # time of a step or the memory depends on changes in Meep², so that measurements of other code are not reused
-MEASUREMENTS = 4
+MEASUREMENTS = 5
 # The times the plan sums the gradients among the GPUs to time it, after one to warm up
 TIMED_SUMS = 5
 # The tokens a forward pass holds at most (overrides.pass_tokens, see meepsquared._choice) when the plan times no
